@@ -1,7 +1,7 @@
 """
 Intelligence category definitions for LLM-based threat/content classification.
 
-Single source of truth for the 6 categories used by the llm-worker consumer
+Single source of truth for the categories used by the llm-worker consumer
 when analyzing parsed content and writing to ClickHouse intelligence_analytics.
 """
 
@@ -16,6 +16,9 @@ class IntelligenceCategory(StrEnum):
     CYBER_THREAT = "cyber_threat"         # Exploits, ransomware, malware, C2 infrastructure, DDoS
     PHYSICAL_THREAT = "physical_threat"   # Violent extremism, illicit market contraband, sabotage
     MISINFORMATION = "misinformation"     # Coordinated disinfo campaigns, propaganda, astroturfing
+    PHISHING = "phishing"                 # Credential harvesting, fake login pages, social-engineering lures
+    FRAUD_SCAM = "fraud_scam"             # Financial fraud, investment/romance/crypto scams, counterfeit trade
+    EXTREMISM_HATE = "extremism_hate"     # Hate speech, extremist recruitment, incitement to violence
     OTHER = "other"                       # Low-value / general noise
 
 
@@ -32,6 +35,9 @@ CATEGORY_DESCRIPTIONS = {
     IntelligenceCategory.CYBER_THREAT: "Exploits, ransomware, malware, C2 infrastructure, DDoS",
     IntelligenceCategory.PHYSICAL_THREAT: "Violent extremism, illicit market contraband, sabotage",
     IntelligenceCategory.MISINFORMATION: "Coordinated disinfo campaigns, propaganda, astroturfing",
+    IntelligenceCategory.PHISHING: "Credential harvesting, fake login pages, social-engineering lures",
+    IntelligenceCategory.FRAUD_SCAM: "Financial fraud, investment/romance/crypto scams, counterfeit trade",
+    IntelligenceCategory.EXTREMISM_HATE: "Hate speech, extremist recruitment, incitement to violence",
     IntelligenceCategory.OTHER: "Low-value / general noise",
 }
 
@@ -72,6 +78,23 @@ CATEGORY_ANCHOR_TEXTS = {
         "stories, astroturfed social campaigns, or false claims presented as "
         "fact in order to manipulate public opinion or obscure verified "
         "events."
+    ),
+    IntelligenceCategory.PHISHING: (
+        "Content designed to harvest credentials or personal data through "
+        "deception: fake login portals, password-reset lures, bank or "
+        "government impersonation, urgent account-verification messages, "
+        "malicious links disguised as legitimate services."
+    ),
+    IntelligenceCategory.FRAUD_SCAM: (
+        "Financial deception aimed at taking money or property: investment "
+        "and crypto scams, romance scams, fake marketplaces and job offers, "
+        "counterfeit goods trade, advance-fee fraud, money-laundering "
+        "solicitations."
+    ),
+    IntelligenceCategory.EXTREMISM_HATE: (
+        "Content promoting hatred or violence against groups or individuals: "
+        "extremist recruitment and propaganda, dehumanising rhetoric, "
+        "incitement to attacks, glorification of terrorists or mass violence."
     ),
     IntelligenceCategory.OTHER: (
         "General news, sports, weather, entertainment, lifestyle, product "

@@ -10,16 +10,19 @@ filter, and the site only recoverable by parsing the item's URL elsewhere.
 
 New objects are laid out as folders::
 
-    example.com/JOB00000001_ITEM00000317.json
+    example.com/JOB00000001/ITEM00000317.json
 
-so the site is the first path segment, and MinIO can list a single site with a
-prefix - which is exactly what the Storage page's Site filter sends.
+so the site is the first path segment, the job the second and the item the
+third. MinIO can then list a single site, a single job, or a single item with a
+prefix - which is what the Storage page's Site filter and its folder browse
+send. One site is usually covered by several jobs over time, so separating the
+job level keeps those runs from colliding into one flat folder.
 
-Existing objects keep their flat names. Nothing was renamed: rewriting keys in
-place would orphan every stored ``raw_html_path``/``parsed_json_path`` already
-persisted in Postgres, ClickHouse and Elasticsearch. The storage routes still
-read the job id out of both forms (``_job_id_from_object`` uses a regex, not a
-split), so old and new coexist.
+Objects written before the three-level layout keep their old names until
+migrated; ``scripts/migrate_storage_layout.py`` moves them and rewrites the
+stored ``raw_html_path``/``parsed_json_path``/``exports.file_path`` values. The
+storage routes read the job id out of every form (``_job_id_from_object`` uses a
+regex, not a split), so old and new coexist safely during the migration.
 """
 
 import re
@@ -73,9 +76,9 @@ def site_from_url(url: str | None) -> str:
 
 
 def _folder(site: str | None, job_id: str, item_id: str) -> str:
-    """`site/JobID_ItemID` - the shared tail of every folder-style name."""
+    """`site/JobID/ItemID` - the shared path of every folder-style name."""
     label = _SAFE_SITE.sub("-", (site or "unknown").lower()).strip("-.") or "unknown"
-    return f"{label}/{_normalize_job_id(job_id)}_{_normalize_item_id(item_id)}"
+    return f"{label}/{_normalize_job_id(job_id)}/{_normalize_item_id(item_id)}"
 
 
 def item_object_name(
@@ -100,13 +103,13 @@ def item_object_name(
         File extension including the dot.
     site : str | None
         Source host, from :func:`site_from_url`. When given, the name is laid out
-        as ``site/JobID_ItemID.ext``; when omitted the legacy flat form is used,
+        as ``site/JobID/ItemID.ext``; when omitted the legacy flat form is used,
         so any caller not yet updated keeps working unchanged.
 
     Returns
     -------
     str
-        ``example.com/JOB00000060_ITEM00000317.json`` when ``site`` is given,
+        ``example.com/JOB00000060/ITEM00000317.json`` when ``site`` is given,
         otherwise ``deep_parsed_JOB00000060_ITEM00000317.json``.
     """
     if site:

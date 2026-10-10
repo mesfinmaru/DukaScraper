@@ -198,8 +198,100 @@ class TestDataTypeDOCX:
         assert "memo body" in result.text
 
 
+class TestDeepBinaryFlow:
+    @pytest.mark.parametrize(
+        ("kind", "content_type", "payload", "text"),
+        [
+            (ContentKind.PDF, "application/pdf", MINIMAL_PDF, "Hello PDF"),
+            (
+                ContentKind.DOCX,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                _make_docx("Deep DOCX body"),
+                "Deep DOCX body",
+            ),
+        ],
+        ids=["pdf", "docx"],
+    )
+    async def test_deep_binary_uses_shared_raw_parser_flow(
+        self, monkeypatch, kind, content_type, payload, text
+    ):
+        archived: list[dict] = []
+        raw_store = DEEP.RAW_STORE
+
+        async def _store(**kwargs):
+            archived.append(kwargs)
+            return raw_store.build_ref(**kwargs)
+
+        monkeypatch.setattr(DEEP.RAW_STORE, "store", _store)
+        monkeypatch.setattr(
+            DEEP,
+            "_ingest_client",
+            lambda _is_onion: _FakeClient(
+                _FakeResponse(
+                    content=payload,
+                    headers={"content-type": content_type},
+                    url=f"https://x.test/file.{kind.value}",
+                )
+            ),
+        )
+        monkeypatch.setattr(DEEP.pg_client, "record_crawl_log", AsyncRecorder())
+        monkeypatch.setattr(DEEP, "publish_job_stage", AsyncRecorder())
+
+        producer = FakeProducer()
+        request = CrawlRequest(
+            job_id="JOB-DEEP-BINARY",
+            url=f"https://x.test/file.{kind.value}",
+            worker_type="deep",
+            language="en",
+        )
+        await DEEP.process_non_html_content(producer, request, "ITEM-DEEP-BINARY", kind)
+
+        assert len(archived) == 1
+        assert archived[0]["payload"] == payload
+        assert len(producer.sent) == 1
+        topic, value, key = producer.sent[0]
+        assert topic == DEEP.CRAWL_RAW_TOPIC
+        assert key == b"JOB-DEEP-BINARY"
+        result = CrawlResult(**json.loads(value))
+        assert result.content_kind == kind.value
+        assert text in result.html
+        assert result.raw_object_path and result.raw_object_path.endswith(
+            ".pdf" if kind is ContentKind.PDF else ".docx"
+        )
+        assert result.raw_size_bytes == len(payload)
+
+
 class TestDataTypeAudio:
     """Audio: crawl worker hand-off -> transcribe worker -> CrawlResult."""
+
+    async def test_deep_hands_off_audio_to_transcriber(self, monkeypatch):
+        register = AsyncRecorder()
+        logs = AsyncRecorder()
+        stages = AsyncRecorder()
+        monkeypatch.setattr(DEEP.pg_client, "register_job_tasks", register)
+        monkeypatch.setattr(DEEP.pg_client, "record_crawl_log", logs)
+        monkeypatch.setattr(DEEP, "publish_job_stage", stages)
+
+        producer = FakeProducer()
+        request = CrawlRequest(
+            job_id="JOB-DEEP-AUDIO",
+            url="https://x.test/podcast.mp3",
+            worker_type="deep",
+            language="en",
+        )
+        await DEEP.process_non_html_content(
+            producer, request, "ITEM-DEEP-AUDIO", ContentKind.AUDIO
+        )
+
+        assert register.calls == [("JOB-DEEP-AUDIO", 1)]
+        assert len(producer.sent) == 1
+        topic, value, key = producer.sent[0]
+        assert topic == "audio.requests"
+        assert key == b"JOB-DEEP-AUDIO"
+        handed = AudioTranscriptionRequest(**json.loads(value))
+        assert handed.item_id == "ITEM-DEEP-AUDIO"
+        assert handed.worker_type == "deep"
+        assert handed.network == "surface"
 
     async def test_surface_hands_off_audio_and_transcribe_emits_result(self, monkeypatch):
         from app.storage.postgres.client import pg_client
@@ -251,9 +343,19 @@ class TestDataTypeAudio:
         )
         settled = AsyncRecorder()
         monkeypatch.setattr(TRANSCRIBE.pg_client, "complete_job_task", settled)
+        monkeypatch.setattr(TRANSCRIBE.pg_client, "record_crawl_log", AsyncRecorder())
+
+        audio_payload = b"ID3\x04" + b"\x00" * 64
+        archived: list[dict] = []
+
+        async def _store_audio(**kwargs):
+            archived.append(kwargs)
+            return TRANSCRIBE.RAW_STORE.build_ref(**kwargs)
+
+        monkeypatch.setattr(TRANSCRIBE.RAW_STORE, "store", _store_audio)
 
         async def _fetch(url):
-            return b"ID3\x04" + b"\x00" * 64, "audio/mpeg", 200
+            return audio_payload, "audio/mpeg", 200
 
         monkeypatch.setattr(TRANSCRIBE, "_fetch_audio", _fetch)
 
@@ -265,10 +367,13 @@ class TestDataTypeAudio:
         assert out_topic == "crawl.raw"
         assert out_key == b"JOB-CAP"
         result = CrawlResult(**json.loads(out_value))
+        assert archived[0]["payload"] == audio_payload
         assert result.content_kind == "audio"
         assert result.html == "spoken words"
         assert result.worker == "surface"
         assert result.network == "surface"
+        assert result.raw_object_path and result.raw_object_path.endswith(".mp3")
+        assert result.raw_size_bytes == len(audio_payload)
 
     async def test_audio_is_never_converted_inline(self):
         """The crawl fast path must refuse to transcribe audio itself."""

@@ -53,19 +53,23 @@ if APP_ENV == "wsl":
     from app.common.config import wsl_settings  # noqa
 
 from app.common.config.settings import settings
+from app.common.logger.logger import setup_logging as _setup_worker_logging
 from app.language.cleaning.cleaner import clean_and_extract_text
 from app.language.language_detection.detector import detect_language_from_text, ETHIOPIC_LANGUAGES
+from app.language.language_filter import filter_language
 from app.language.quality.scorer import score_text_quality
 
 # All languages the pipeline can detect and store
 SUPPORTED_LANGUAGES = ETHIOPIC_LANGUAGES | {
     "en", "fr", "es", "de", "it", "pt", "sw", "tr", "hi", "ar", "ru",
 }
-from app.pipeline.schemas import CrawlRequest, ParsedItem, ParsedItemData
+from app.pipeline.schemas import CrawlRequest, CrawlResult, ParsedItem, ParsedItemData
+from app.services.browser_interaction_service import BrowserInteractionEngine
 from app.services.content_fingerprint_service import generate_fingerprint
 from app.services.content_ingestion_service import ContentIngestionService, ContentKind
 from app.services.link_extraction_service import LinkExtractionService
-from app.services.raw_object_store import RawObjectStore, RawObjectRef, record_raw_metadata
+from app.services.page_interaction_service import detect_search_forms
+from app.services.raw_object_store import RawObjectStore
 
 RAW_STORE = RawObjectStore()
 from app.common.utils.minio_naming import parsed_name, raw_name, raw_suffix, site_from_url
@@ -88,9 +92,15 @@ from app.storage.clickhouse.client import ch_client
 from app.storage.postgres.client import pg_client
 from workers.common import (
     complete_job_task_from_message,
+    bind_durable_task_lease,
+    claim_durable_task_from_message,
     extract_and_queue_children,
     extract_job_context,
     fail_job_from_message,
+    handoff_durable_task,
+    start_durable_task_heartbeat,
+    stop_durable_task_heartbeat,
+    unbind_durable_task_lease,
     owns_message,
     shared_proxy_manager,
     wait_while_paused as _wait_while_paused,
@@ -128,11 +138,20 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Only configure root logging when executed as a script. When imported as a
 # module (tests, tooling), leave the host process's logging setup untouched.
+#
+# In the container this has to be the shared JSON setup, not basicConfig: every
+# other worker (surface, dark, discovery, parser, transcribe, exporter) logs one
+# JSON object per line, so the deep worker was the only container whose output
+# could not be parsed the same way — its timing/phase lines arrived as bare
+# prose alongside everyone else's structured records.
 if __name__ == "__main__" or __name__ == "workers.deep-worker.main":
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    )
+    if APP_ENV == "docker":
+        _setup_worker_logging(level=logging.INFO, json_output=True)
+    else:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        )
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -141,6 +160,7 @@ logger = logging.getLogger(__name__)
 KAFKA_BOOTSTRAP_SERVERS: str = settings.KAFKA_BOOTSTRAP_SERVERS
 CONSUME_TOPIC: str = settings.crawl_request_topic
 PRODUCE_TOPIC: str = settings.crawl_parsed_topic
+CRAWL_RAW_TOPIC: str = settings.crawl_raw_topic
 WORKER_TYPE: str = "deep"
 
 # ---------------------------------------------------------------------------
@@ -197,6 +217,56 @@ def _resolve_camoufox_limit() -> int:
 
 
 _camoufox_slots = asyncio.Semaphore(_resolve_camoufox_limit())
+CAMOUFOX_MIN_AVAILABLE_MEMORY_MB = max(
+    0, int(os.getenv("DEEP_CAMOUFOX_MIN_AVAILABLE_MEMORY_MB", "1400"))
+)
+PORTAL_HANDLER_TIMEOUT_SECONDS = float(
+    os.getenv("DEEP_PORTAL_HANDLER_TIMEOUT_SECONDS", "90")
+)
+
+
+def _available_memory_mb() -> int | None:
+    """Read the host-visible memory budget exposed by Docker/Linux."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+async def _acquire_camoufox_slot(job_id: str) -> bool:
+    """Acquire a fallback slot only when another browser fits in RAM."""
+    try:
+        await asyncio.wait_for(_camoufox_slots.acquire(), timeout=30.0)
+    except (asyncio.TimeoutError, TimeoutError):
+        logger.warning(
+            "[%s] No Camoufox slot free within 30s — returning the best "
+            "Patchright content",
+            job_id,
+        )
+        return False
+
+    available = _available_memory_mb()
+    if (
+        available is not None
+        and CAMOUFOX_MIN_AVAILABLE_MEMORY_MB
+        and available < CAMOUFOX_MIN_AVAILABLE_MEMORY_MB
+    ):
+        _camoufox_slots.release()
+        logger.warning(
+            "[%s] Camoufox fallback skipped at %d MiB available; "
+            "minimum is %d MiB",
+            job_id, available, CAMOUFOX_MIN_AVAILABLE_MEMORY_MB,
+        )
+        return False
+    logger.info(
+        "[%s] Camoufox slot acquired with %s MiB available",
+        job_id, available if available is not None else "unknown",
+    )
+    return True
 
 # ---------------------------------------------------------------------------
 # Stealth: comprehensive JavaScript-level anti-detection overrides.
@@ -1702,19 +1772,9 @@ class DeepWorker:
                 # of the job's Chromium context. Past a couple of them the
                 # container runs out of memory and everything degrades at once,
                 # so fallbacks queue for a slot instead of piling up.
-                try:
-                    await asyncio.wait_for(
-                        _camoufox_slots.acquire(), timeout=30.0
-                    )
-                    _slot_acquired = True
-                except (asyncio.TimeoutError, TimeoutError):
-                    logger.warning(
-                        "[%s] No Camoufox slot free within 30s — another "
-                        "job's fallback is still holding the memory budget; "
-                        "returning the best Patchright content",
-                        job_id,
-                    )
+                if not await _acquire_camoufox_slot(job_id):
                     break
+                _slot_acquired = True
                 async with asyncio.timeout(_attempt_cap):
                     # Access AsyncCamoufox via sys.modules at call time so
                     # monkeypatching in tests (and runtime hot-swap) takes effect.
@@ -2065,6 +2125,16 @@ class DeepWorker:
         depth: int = int(payload.get("depth", 0))  # type: ignore[arg-type]
         language: str = str(payload.get("language", "unknown"))
         start_time: float = time.monotonic()
+        phase_time = start_time
+
+        def log_phase(name: str) -> None:
+            nonlocal phase_time
+            now = time.monotonic()
+            logger.debug(
+                "[%s] %s took %.2fs (%.2fs total)",
+                job_id, name.replace("_", " "), now - phase_time, now - start_time,
+            )
+            phase_time = now
         # Outcome of the auto-signup pre-step, if one ran for this job. When a
         # signup was requested but failed, the caller fails the job instead of
         # storing the (useless) form page as a parsed item.
@@ -2367,7 +2437,18 @@ class DeepWorker:
                         job_id, portal_config.name,
                     )
                     handler = PortalHandler(page, portal_config)
-                    portal_result = await handler.run(credentials)
+                    remaining = _remaining_message_budget()
+                    portal_timeout = PORTAL_HANDLER_TIMEOUT_SECONDS
+                    if remaining is not None:
+                        portal_timeout = min(portal_timeout, max(1.0, remaining - 15.0))
+                    try:
+                        portal_result = await asyncio.wait_for(
+                            handler.run(credentials), timeout=portal_timeout
+                        )
+                    except asyncio.TimeoutError as portal_timeout_error:
+                        raise TimeoutError(
+                            f"Portal handler exceeded {portal_timeout:.0f}s"
+                        ) from portal_timeout_error
                     portal_structured_data = portal_result.get("extracted_data", {})  # type: ignore[assignment]
                     # Update content from post-login page
                     content = portal_result.get("html", content) or content
@@ -2382,6 +2463,7 @@ class DeepWorker:
                         len(portal_structured_data),
                         portal_result.get("pages_visited"),
                     )
+                    log_phase("portal_handler_completed")
                     await publish_job_stage(
                         job_id=job_id, url=url,
                         stage="login",
@@ -2408,6 +2490,7 @@ class DeepWorker:
 
                 # --- Diagnostic after login ---
                 await self._log_page_state(page, job_id, "post_login")
+                log_phase("post_login_page_state")
 
             elif self.camoufox_authenticated:
                 logger.info(
@@ -2509,6 +2592,120 @@ class DeepWorker:
                 except Exception as frame_err:
                     logger.debug("[%s] Frame text extraction failed: %s", job_id, frame_err)
 
+            log_phase("rendered_text_extraction")
+
+            # --- Page interaction: AJAX settle, dynamic expansion, nested
+            # frames, search forms, pagination -------------------------------
+            #
+            # Everything here is ADDITIVE to the Cloudflare path and is skipped
+            # outright while a challenge is live or when the content we are
+            # keeping came from the Camoufox fallback (whose content was read
+            # from a different browser; the Patchright page is still parked on
+            # the interstitial, so interacting with it would read the wrong
+            # page). ``is_still_challenge`` is the same signal the store/fail
+            # decision below uses, so the two cannot disagree.
+            interaction_tables: list[dict] = []
+            interaction_pagination: dict = {}
+            interaction_search_forms: list[dict] = []
+            interaction_report: dict = {}
+            interaction_frames = 0
+            _skip_interaction = (
+                not settings.PAGE_INTERACTION_ENABLED
+                or is_still_challenge
+                or used_camoufox_content
+                or _html_is_still_challenge_page(content)
+                or status_code >= 400
+            )
+            if _skip_interaction:
+                logger.debug(
+                    "[%s] Page interaction skipped (challenge=%s, camoufox=%s, status=%d)",
+                    job_id, is_still_challenge, used_camoufox_content, status_code,
+                )
+            else:
+                try:
+                    await publish_job_stage(
+                        job_id=job_id, url=url, stage="interaction", state="active",
+                        detail="Settling AJAX, frames, tables and pagination",
+                    )
+                    search_query = str(payload.get("search_query") or "").strip() or None
+                    # A restricted job (audio/PDF only) will not store the HTML
+                    # this page produces, so following its pagination only burns
+                    # requests. Frames, dynamic expansion and search still run:
+                    # they are part of the page we already loaded, and they are
+                    # how the extra links of a restricted job get discovered.
+                    _wants_html = ContentIngestionService.accepts_datatype(
+                        ContentKind.HTML, str(payload.get("datatype") or "all")
+                    )
+                    engine = BrowserInteractionEngine(
+                        page,
+                        job_id=job_id,
+                        # Reuse the worker's own challenge detector: interaction
+                        # must stop the instant a challenge appears, exactly as
+                        # the rest of this worker does.
+                        blocked_check=_is_cloudflare_challenge,
+                    )
+                    report = await engine.run(
+                        url,
+                        search_query=search_query,
+                        follow_pagination=_wants_html,
+                        main_html=content,
+                    )
+                    if report.html:
+                        content = report.html
+                    frame_text = report.frame_text
+                    if frame_text and len(frame_text) > 40:
+                        rendered_text = (
+                            f"{rendered_text}\n{frame_text}" if rendered_text else frame_text
+                        )
+                    interaction_tables = report.tables
+                    interaction_frames = report.frames_scraped
+                    interaction_pagination = {
+                        "kind": (
+                            "next_links"
+                            if report.pagination_pages
+                            else "dynamic_append" if report.expand_steps else "none"
+                        ),
+                        "count": len(report.pagination_pages),
+                        "pages": [
+                            {
+                                "url": str(page_info.get("url") or ""),
+                                "status_code": int(page_info.get("status_code") or 0),
+                                "table_count": len(page_info.get("tables") or []),
+                            }
+                            for page_info in report.pagination_pages
+                        ],
+                    }
+                    try:
+                        interaction_search_forms = [
+                            form.as_dict()
+                            for form in detect_search_forms(content, url)
+                        ]
+                    except Exception:
+                        interaction_search_forms = []
+                    interaction_report = report.as_dict()
+                    logger.info(
+                        "[%s] Interaction: settled=%s expand=%d frames=%d tables=%d "
+                        "pages=%d search=%s",
+                        job_id, report.settled, report.expand_steps,
+                        report.frames_scraped, len(report.tables),
+                        len(report.pagination_pages),
+                        bool(interaction_report.get("search", {}).get("submitted")),
+                    )
+                    await publish_job_stage(
+                        job_id=job_id, url=url, stage="interaction", state="passed",
+                        detail=(
+                            f"{report.frames_scraped} frame(s), {len(report.tables)} table(s), "
+                            f"{len(report.pagination_pages)} next page(s)"
+                        ),
+                    )
+                except Exception as interaction_err:
+                    # Never fail a page whose content was already captured.
+                    logger.warning(
+                        "[%s] Page interaction failed (non-fatal): %s",
+                        job_id, interaction_err,
+                    )
+            log_phase("page_interaction")
+
             cookies: list[dict[str, object]] = await context.cookies()
             fetch_duration: float = time.monotonic() - start_time
 
@@ -2532,6 +2729,11 @@ class DeepWorker:
                 "navigation_error": navigation_error,
                 "portal_structured_data": portal_structured_data,
                 "signup_result": _last_signup_result,
+                "structured_tables": interaction_tables,
+                "frames_scraped": interaction_frames,
+                "pagination": interaction_pagination,
+                "search_forms": interaction_search_forms,
+                "interaction": interaction_report,
             }
 
         except Exception as exc:
@@ -2549,6 +2751,11 @@ class DeepWorker:
                 "error": str(exc),
                 "navigation_error": str(exc),
                 "portal_structured_data": {},
+                "structured_tables": [],
+                "frames_scraped": 0,
+                "pagination": {},
+                "search_forms": [],
+                "interaction": {},
             }
         finally:
             await page.close()
@@ -2633,11 +2840,27 @@ async def process_non_html_content(
 ) -> None:
     """Ingest PDF/DOCX/audio without starting a browser.
 
-    PDF/DOCX are converted by the shared ContentIngestionService and emitted as
-    a ParsedItem (deep's existing contract — it publishes crawl.parsed
-    directly). Audio is handed off to the transcribe-worker, exactly as
-    surface/dark do.
+    PDF/DOCX are converted by the shared ContentIngestionService and sent as
+    CrawlResult messages through crawl.raw, like surface/dark. Audio is handed
+    off to the transcribe-worker.
     """
+    datatype = getattr(request, "datatype", "all")
+    if not ContentIngestionService.accepts_datatype(kind, datatype):
+        await pg_client.record_crawl_log(
+            request.job_id, item_id, request.url, WORKER_TYPE,
+            "datatype_filtered", "skipped", request.retry_count,
+            details=f"{kind.value} not wanted for datatype '{datatype}'",
+        )
+        await publish_job_stage(
+            job_id=request.job_id, url=request.url, stage="site_finished",
+            state="passed", item_id=item_id, detail=f"skipped: not {datatype}",
+        )
+        logger.info(
+            "[%s] Skipping %s (%s) — datatype=%s",
+            request.job_id, request.url, kind.value, datatype,
+        )
+        return
+
     from urllib.parse import urlparse as _urlparse
 
     _host = (_urlparse(request.url).hostname or "").lower()
@@ -2686,15 +2909,7 @@ async def process_non_html_content(
         )
         return
 
-    extracted_text = ingestion.text
-    detected_language = detect_language_from_text(extracted_text, request.language)
-
-    # Folder layout: <site>/<JobID>_<ItemID>.<ext>, so the Storage page can
-    # list one site with a prefix instead of scanning the whole bucket. The raw
-    # object holds the ORIGINAL bytes (a real .pdf/.docx) — storing the text we
-    # just extracted under a .html name meant the raw bucket held no raw
-    # anything, and re-reading the file meant re-fetching it from the origin.
-    site = site_from_url(request.url)
+    # Preserve the original binary and let the shared parser own parsed output.
     raw_ref = await RAW_STORE.store(
         job_id=request.job_id,
         item_id=item_id,
@@ -2702,46 +2917,28 @@ async def process_non_html_content(
         worker=WORKER_TYPE,
         payload=ingestion.raw_bytes,
         content_type=ingestion.content_type,
-        site=site,
     )
-    parsed_object = parsed_name(WORKER_TYPE, request.job_id, item_id, site)
-    raw_object = raw_ref.object_name if raw_ref else raw_name(
-        WORKER_TYPE, request.job_id, item_id, site, raw_suffix(
-            url=ingestion.final_url, content_type=ingestion.content_type,
-            payload=ingestion.raw_bytes,
-        )
-    )
-
-    parsed_data = ParsedItemData(
-        extracted_text=extracted_text,
-        character_count=len(extracted_text),
-        original_status_code=ingestion.status_code,
-        detected_language=detected_language,
-        payload_size_bytes=ingestion.payload_size_bytes,
-        requested_language=request.language,
-        content_kind=ingestion.kind.value,
-    )
-    parsed_item = ParsedItem(
+    result = CrawlResult(
         job_id=request.job_id,
-        item_id=item_id,
+        task_id=request.task_id,
         url=ingestion.final_url,
         worker=WORKER_TYPE,
-        language=detected_language,
-        data=parsed_data.model_dump(),
-        status="completed",
+        item_id=item_id,
+        html=ingestion.text,
+        status_code=ingestion.status_code,
+        language=request.language,
+        network=network,
+        depth=request.depth,
+        content_kind=ingestion.kind.value,
+        content_type=ingestion.content_type,
+        raw_object_path=raw_ref.path if raw_ref else None,
+        raw_content_type=raw_ref.content_type if raw_ref else None,
+        raw_size_bytes=raw_ref.size_bytes if raw_ref else None,
+        raw_sha256=raw_ref.sha256 if raw_ref else None,
     )
-    parsed_bytes = parsed_item.model_dump_json().encode("utf-8")
-    await save_to_minio(PARSED_BUCKET, parsed_object, parsed_bytes)
-    await pg_client.system_pool.execute(
-        "UPDATE parsed_items SET raw_html_path = $1, parsed_json_path = $2 WHERE item_id = $3",
-        raw_ref.path if raw_ref else f"s3://{RAW_BUCKET}/{raw_object}",
-        f"s3://{PARSED_BUCKET}/{parsed_object}",
-        item_id,
-    )
-    if raw_ref is not None:
-        await record_raw_metadata(item_id, raw_ref)
-    await producer.send_and_wait(
-        PRODUCE_TOPIC, value=parsed_bytes, key=request.job_id.encode("utf-8")
+    await handoff_durable_task(
+        producer, task_id=request.task_id, topic=CRAWL_RAW_TOPIC,
+        worker_type="parser", message=result,
     )
     await pg_client.record_crawl_log(
         request.job_id, item_id, ingestion.final_url, WORKER_TYPE,
@@ -2758,7 +2955,7 @@ async def process_non_html_content(
     )
     logger.info(
         "[%s] Extracted %s for %s (%d chars)",
-        request.job_id, ingestion.kind.value, request.url, len(extracted_text),
+        request.job_id, ingestion.kind.value, request.url, len(ingestion.text),
     )
 
 
@@ -2780,6 +2977,17 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
             request.job_id, request.worker_type, WORKER_TYPE,
         )
         return
+
+    request_phase_time = time.monotonic()
+
+    def log_request_phase(name: str) -> None:
+        nonlocal request_phase_time
+        now = time.monotonic()
+        logger.debug(
+            "[%s] %s took %.2fs",
+            request.job_id, name.replace("_", " "), now - request_phase_time,
+        )
+        request_phase_time = now
 
     # --- Pause gate ---
     # Wait rather than skip: discarding the message would lose this page.
@@ -2830,7 +3038,8 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
 
     # Mark job as running in PostgreSQL
     await pg_client.update_job_status(request.job_id, "running")
-    item_id: str = await pg_client.allocate_item_id()
+    item_id: str = request.item_id or await pg_client.allocate_item_id()
+    request.item_id = item_id
 
     # --- Per-job proxy routing ---
     # Only route dark-web (.onion/.i2p) through Tor.  Regular sites
@@ -2956,12 +3165,30 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
                 )
 
     # Build the payload for the browser renderer
+    #
+    # ``search_query`` drives optional search-form interaction: when the caller
+    # supplied a query, the browser pass fills the page's own search box (or
+    # navigates the GET form's URL) and continues on the results page. Absent a
+    # query nothing is submitted — crawling a site's search endpoint on every
+    # page would be both surprising and expensive.
+    _interaction_params = request.job_params.get("interaction")
+    _search_query = (
+        request.job_params.get("search_query")
+        or request.job_params.get("interaction_query")
+        or (
+            _interaction_params.get("search_query")
+            if isinstance(_interaction_params, dict)
+            else None
+        )
+    )
     payload: dict[str, object] = {
         "job_id": request.job_id,
         "url": request.url,
         "language": request.language,
         "depth": request.depth,
         "max_depth": request.max_depth,
+        "datatype": getattr(request, "datatype", "all"),
+        "search_query": _search_query,
         "credentials": request.job_params.get("credentials"),
         "auto_signup": request.job_params.get("auto_signup") or request.job_params.get("allow_signup"),
         "auto_password": request.job_params.get("auto_password"),
@@ -2973,6 +3200,7 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
 
     worker = DeepWorker()
     result_data = await worker.process_job(_job_context, payload)
+    log_request_phase("browser_process_job_returned")
 
     # Clean up per-job Tor context (don't close the shared one)
     if _job_context is not _browser_context:
@@ -2988,6 +3216,11 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
     nav_error: str | None = result_data.get("navigation_error")  # type: ignore[assignment]
     fetch_duration: float = float(result_data.get("fetch_duration", 0.0))
     portal_structured_data: dict[str, object] = dict(result_data.get("portal_structured_data", {}))  # type: ignore[arg-type]
+    interaction_tables: list[dict] = list(result_data.get("structured_tables") or [])  # type: ignore[arg-type]
+    interaction_frames: int = int(result_data.get("frames_scraped") or 0)  # type: ignore[arg-type]
+    interaction_pagination: dict = dict(result_data.get("pagination") or {})  # type: ignore[arg-type]
+    interaction_search_forms: list[dict] = list(result_data.get("search_forms") or [])  # type: ignore[arg-type]
+    interaction_report: dict = dict(result_data.get("interaction") or {})  # type: ignore[arg-type]
 
     # Per-attempt performance metric (mirrors surface/dark workers; non-fatal —
     # ClickHouse outages must never break the crawl pipeline).
@@ -3144,6 +3377,7 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
     detected_language = detect_language_from_text(detection_text or "", "unknown")
     if not extracted_text and detection_text:
         extracted_text = detection_text
+    log_request_phase("text_clean_language_detection")
 
     # Fallback: honour the <html lang="..."> attribute when statistical detection is unsure
     if detected_language not in SUPPORTED_LANGUAGES:
@@ -3156,19 +3390,33 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
         except Exception:
             pass
 
-    # --- Language gate (parity with parser-worker) ---
-    # Unsupported or mismatched languages are flagged, not dropped: the item is
-    # stored and published but marked needs_review, matching the parser-worker
-    # contract so the exporter and llm-worker can skip it downstream.
-    language_mismatch = False
-    language_rejection_reason: str | None = None
-    if detected_language not in SUPPORTED_LANGUAGES:
-        language_mismatch = True
-        language_rejection_reason = "unsupported_language"
-        detected_language = "unknown"
-    elif requested_lang in SUPPORTED_LANGUAGES and detected_language != requested_lang:
-        language_mismatch = True
-        language_rejection_reason = "language_mismatch"
+    # --- Strict language gate ---
+    language_result = filter_language(detection_text or extracted_text or "", requested_lang)
+    datatype = getattr(request, "datatype", "all")
+    if ContentIngestionService.should_skip_html_language_mismatch(
+        language_result.matches, datatype
+    ):
+        await pg_client.record_crawl_log(
+            request.job_id, item_id, request.url, WORKER_TYPE,
+            language_result.rejection_reason or "language_mismatch", "skipped",
+            request.retry_count,
+            details=f"detected={language_result.detected_language}; requested={requested_lang}",
+        )
+        await publish_job_stage(
+            job_id=request.job_id, url=request.url, stage="site_finished",
+            state="passed", detail=f"skipped: {language_result.rejection_reason}",
+        )
+        logger.info(
+            "[%s] Skipping language mismatch for %s (detected=%s, requested=%s)",
+            request.job_id, request.url, language_result.detected_language, requested_lang,
+        )
+        return
+    if not language_result.matches:
+        logger.info(
+            "[%s] Traversing %s-language HTML as a %s discovery page",
+            request.job_id, language_result.detected_language, datatype,
+        )
+    detected_language = language_result.detected_language
 
     # Extract title from meta tags / <title> / first heading
     # (needed by the interstitial guard below AND stored on the parsed item)
@@ -3300,6 +3548,40 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
         )
         return
 
+    # --- Datatype enforcement ---
+    # The rendered page is still walked for links that match the requested
+    # content type, but an ordinary page is not stored as an article when the
+    # job asked for something else (e.g. audio only).
+    datatype = getattr(request, "datatype", "all")
+    if not ContentIngestionService.accepts_datatype(ContentKind.HTML, datatype):
+        try:
+            await extract_and_queue_children(
+                producer=producer,
+                request=request,
+                html=html,
+                consume_topic=CONSUME_TOPIC,
+                redis_url=settings.REDIS_URL,
+            )
+        except Exception:
+            logger.exception(
+                "[%s] Datatype-filtered link extraction failed — continuing without children",
+                request.job_id,
+            )
+        await pg_client.record_crawl_log(
+            request.job_id, item_id, request.url, WORKER_TYPE,
+            "datatype_filtered", "skipped", request.retry_count,
+            details=f"html not wanted for datatype '{datatype}'",
+        )
+        await publish_job_stage(
+            job_id=request.job_id, stage="site_finished", state="passed",
+            url=request.url, item_id=item_id, detail=f"skipped: not {datatype}",
+        )
+        logger.info(
+            "[%s] Not capturing %s (html) — datatype=%s",
+            request.job_id, request.url, datatype,
+        )
+        return
+
     canonical_url = LinkExtractionService.normalize_url(request.url)
 
     payload_size = len(html.encode("utf-8"))
@@ -3307,8 +3589,6 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
 
     status = "completed"
     if not extracted_text or quality_score < 0.35:
-        status = "needs_review"
-    if status == "completed" and language_mismatch:
         status = "needs_review"
 
     # --- Persist parsed_items metadata in PostgreSQL ---
@@ -3325,6 +3605,7 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
         word_count=len(extracted_text.split()) if extracted_text else 0,
     )
     resolved_item_id = item_record["item_id"]
+    log_request_phase("postgres_create_parsed_item")
 
     # --- Content fingerprint + 3-tier dedup (parity with surface worker) ---
     # Deep items previously skipped fingerprinting entirely, so browser-tier
@@ -3375,6 +3656,7 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
                 duplicate_of=dup_of,
                 duplicate_type=dup_type,
             )
+            log_request_phase("postgres_fingerprint_storage")
         except Exception as fp_err:
             logger.debug("Fingerprint storage failed (non-fatal): %s", fp_err)
 
@@ -3384,6 +3666,7 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
     parsed_object = parsed_name(WORKER_TYPE, request.job_id, resolved_item_id, site)
 
     await save_to_minio(RAW_BUCKET, raw_object, html.encode("utf-8"), "text/html; charset=utf-8")
+    log_request_phase("minio_raw_upload")
 
     parsed_data = ParsedItemData(
         extracted_text=extracted_text or "",
@@ -3394,9 +3677,21 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
         fetch_duration=fetch_duration,
         payload_size_bytes=payload_size,
         portal_structured_data=portal_structured_data if portal_structured_data else None,
+        # Tables/frames/pagination the browser pass found are carried on the
+        # item, including tables that only ever existed inside a frame.
+        structured_tables=interaction_tables,
+        frames_scraped=interaction_frames,
+        pagination=interaction_pagination,
+        search_forms=interaction_search_forms,
+        interaction=interaction_report,
         requested_language=requested_lang,
-        language_mismatch=language_mismatch,
-        language_rejection_reason=language_rejection_reason,
+        language_mismatch=False,
+        language_rejection_reason=None,
+        # This tier scored the page above to decide its status, but never
+        # carried the value into the payload: ParsedItemData defaulted it to
+        # null, so every deep-tier item was stored without a quality score and
+        # the UI silently dropped the quality bar for exactly those articles.
+        content_quality_score=quality_score,
     )
 
     parsed_item = ParsedItem(
@@ -3411,6 +3706,7 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
 
     parsed_bytes = parsed_item.model_dump_json().encode("utf-8")
     await save_to_minio(PARSED_BUCKET, parsed_object, parsed_bytes)
+    log_request_phase("minio_parsed_upload")
 
     # Update parsed_items with MinIO paths
     raw_html_path = f"s3://{RAW_BUCKET}/{raw_object}"
@@ -3421,13 +3717,17 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
         parsed_json_path,
         resolved_item_id,
     )
+    log_request_phase("postgres_path_update")
 
     # --- Publish to crawl.parsed ---
-    await producer.send_and_wait(
-        PRODUCE_TOPIC,
-        value=parsed_bytes,
-        key=request.job_id.encode("utf-8"),
+    await handoff_durable_task(
+        producer,
+        task_id=request.task_id,
+        topic=PRODUCE_TOPIC,
+        worker_type="outbox",
+        message=parsed_item.model_dump(),
     )
+    log_request_phase("kafka_publish")
     # Item-level progress: this site is done.
     await publish_job_stage(
         job_id=request.job_id, stage="site_finished", state="passed",
@@ -3451,6 +3751,7 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
                 "[%s] Recursive crawl queued %d child pages (%d duplicates skipped)",
                 request.job_id, _queued, _skipped,
             )
+        log_request_phase("recursive_child_extraction")
     except Exception:
         logger.exception(
             "[%s] Recursive link extraction failed — continuing without children",
@@ -3466,6 +3767,7 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
         "completed",
         request.retry_count,
     )
+    log_request_phase("postgres_crawl_log")
     logger.info(
         "Published parsed result for %s (lang=%s, chars=%d, quality=%.2f)",
         request.url,
@@ -3488,7 +3790,14 @@ async def process_message_safely(producer: AIOKafkaProducer, message_value: byte
     the outcome rules in ``pg_client.complete_job_task`` decide the job's
     status from what actually completed.
     """
+    task_id, lease_token = await claim_durable_task_from_message(message_value, WORKER_TYPE)
+    if task_id and not lease_token:
+        logger.debug("[%s] Skipping already-claimed durable task %s", WORKER_TYPE, task_id)
+        return
+    heartbeat = start_durable_task_heartbeat(task_id, lease_token)
+    lease_context = bind_durable_task_lease(lease_token)
     failed_reason: str | None = None
+    cancelled = False
     # True only when this message must take the whole job down with it (an
     # exception escaping process_request). A page that merely ran out of its
     # time budget is a per-page failure: its site timeline closes as failed,
@@ -3512,6 +3821,7 @@ async def process_message_safely(producer: AIOKafkaProducer, message_value: byte
                 timeout=settings.DEEP_MESSAGE_BUDGET_SECONDS,
             )
         except asyncio.CancelledError:
+            cancelled = True
             raise
         except TimeoutError:
             job_id, url = extract_job_context(message_value)
@@ -3566,12 +3876,16 @@ async def process_message_safely(producer: AIOKafkaProducer, message_value: byte
             _message_deadline.reset(deadline_token)
             if job_tag_token is not None:
                 reset_current_job_id(job_tag_token)
-            await complete_job_task_from_message(
-                message_value,
-                worker_type=WORKER_TYPE,
-                failed=fatal,
-                fail_reason=failed_reason,
-            )
+            unbind_durable_task_lease(lease_context)
+            await stop_durable_task_heartbeat(heartbeat)
+            if not cancelled:
+                await complete_job_task_from_message(
+                    message_value,
+                    worker_type=WORKER_TYPE,
+                    failed=fatal,
+                    fail_reason=failed_reason,
+                    lease_token=lease_token,
+                )
 
 
 # =========================================================================
@@ -3801,7 +4115,9 @@ async def main() -> None:
         async for msg in consumer:
             metrics.record_consumed()
             task_ctx = contextvars.copy_context()
-            task = asyncio.create_task(process_message_safely(producer, msg.value), context=task_ctx)
+            task = health_server.track_task(
+                asyncio.create_task(process_message_safely(producer, msg.value), context=task_ctx)
+            )
             tasks.add(task)
             task.add_done_callback(_task_done)
     except asyncio.CancelledError:

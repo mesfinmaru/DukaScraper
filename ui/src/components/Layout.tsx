@@ -3,8 +3,8 @@ import { NavLink, Outlet, useLocation } from "react-router-dom"
 import {
   Activity,
   BarChart3,
+  BellRing,
   HardDrive,
-  Inbox,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -16,10 +16,12 @@ import {
   Waypoints,
 } from "lucide-react"
 import { api } from "../api"
+import { ConnectivityContext, useConnectivity } from "../connectivity"
 import { useAuth } from "../config"
 import { DEFAULT_REFRESH_MS, useAutoRefresh } from "../useAutoRefresh"
 import { cn } from "../utils"
 import { ThemeToggle } from "../theme"
+import { ConnectivityBanner } from "./ConnectivityBanner"
 import { HealthPill } from "./HealthPill"
 import { Logo } from "./Logo"
 import { useConfirm } from "./ui"
@@ -31,7 +33,7 @@ const NAV_ITEMS = [
   { to: "/search", label: "Search", icon: Search, end: false },
   { to: "/storage", label: "Storage", icon: HardDrive, end: false },
   { to: "/analytics", label: "Analytics", icon: BarChart3, end: false },
-  { to: "/alerts", label: "Alerts", icon: Inbox, end: false },
+  { to: "/alerts", label: "Alerts", icon: BellRing, end: false },
 ]
 
 const ADMIN_NAV_ITEMS = [
@@ -41,17 +43,24 @@ const ADMIN_NAV_ITEMS = [
 
 function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
   const { session } = useAuth()
-  const navItems = [...NAV_ITEMS, ...(session?.user.role === "admin" ? ADMIN_NAV_ITEMS : [])]
+  const isAdmin = session?.user.role === "admin"
+  const navItems = [...NAV_ITEMS, ...(isAdmin ? ADMIN_NAV_ITEMS : [])]
   // Keep the unread count in the navigation so it remains visible on every
   // page without competing with the account and health controls in the header.
-  const [unread, setUnread] = useState(0)
+  // Split by kind because they answer different questions: a threat count is
+  // content needing review, a system count is the platform misbehaving. Both
+  // are red (deeper red for system incidents) so an alert badge always reads
+  // as red, matching the Alerts page, while staying tellable apart.
+  const [unread, setUnread] = useState({ threat: 0, system: 0 })
   const loadUnread = useCallback(async () => {
     try {
-      setUnread((await api.getUnreadAlerts()).unread)
+      const data = await api.getUnreadAlerts()
+      setUnread({ threat: data.threat, system: data.system })
     } catch {
       /* keep the last known count rather than flashing zero */
     }
   }, [])
+  const unreadTotal = unread.threat + unread.system
   useAutoRefresh({ load: loadUnread, intervalMs: DEFAULT_REFRESH_MS })
 
   return (
@@ -78,11 +87,34 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
           >
             <item.icon className="h-3.5 w-3.5 shrink-0" />
             {item.label}
-            {item.to === "/alerts" && unread > 0 && (
-              <span className="ml-auto rounded-full bg-rose-500/90 px-1.5 py-0.5 text-[10px] font-bold text-white">
-                {unread > 99 ? "99+" : unread}
-              </span>
-            )}
+            {item.to === "/alerts" &&
+              (unreadTotal > 0 ? (
+                // Counters live inside the nav row rather than floating outside
+                // it, so the number is anchored to the item it describes and
+                // the row's right edge stays put as counts change.
+                <span className="ml-auto flex items-center gap-1">
+                  {unread.system > 0 && (
+                    <span
+                      title={`${unread.system} unread system incident${unread.system === 1 ? "" : "s"}`}
+                      className="rounded-full bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold leading-4 text-white"
+                    >
+                      {unread.system > 99 ? "99+" : unread.system}
+                    </span>
+                  )}
+                  {unread.threat > 0 && (
+                    <span
+                      title={`${unread.threat} unread threat alert${unread.threat === 1 ? "" : "s"}`}
+                      className="rounded-full bg-rose-500/90 px-1.5 py-0.5 text-[10px] font-bold leading-4 text-white"
+                    >
+                      {unread.threat > 99 ? "99+" : unread.threat}
+                    </span>
+                  )}
+                </span>
+              ) : (
+                // Rendered even at zero so the label does not shift sideways
+                // every time the badge appears or clears.
+                <span className="ml-auto w-8" aria-hidden="true" />
+              ))}
           </NavLink>
         ))}
       </nav>
@@ -92,6 +124,7 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
 
 export function Layout() {
   const { session, logout } = useAuth()
+  const connectivity = useConnectivity()
   const location = useLocation()
   const { confirm, confirmDialog } = useConfirm()
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -130,6 +163,7 @@ export function Layout() {
   }, [])
 
   return (
+    <ConnectivityContext.Provider value={connectivity}>
     <div className="flex min-h-screen">
       <aside className="sticky top-0 hidden h-screen w-56 shrink-0 flex-col border-r border-slate-800/70 bg-[#050b08] md:flex">
         <SidebarContent />
@@ -197,11 +231,14 @@ export function Layout() {
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-5 sm:px-6 lg:px-7">
+        <ConnectivityBanner />
+
+        <main className="mx-auto w-full max-w-7xl flex-1 px-3 py-4 sm:px-6 lg:px-7">
           <Outlet />
         </main>
       </div>
       {confirmDialog}
     </div>
+    </ConnectivityContext.Provider>
   )
 }

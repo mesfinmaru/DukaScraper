@@ -53,6 +53,8 @@ DEEP_FLOW_ADDITIONS = {
     "clickhouse perf metric": "write_crawler_performance(",
     "parsing stage": 'stage="parsing"',
     "postgres pool closed on shutdown": "await pg_client.close()",
+    "binary output uses shared raw pipeline": "CRAWL_RAW_TOPIC: str = settings.crawl_raw_topic",
+    "binary output uses shared result schema": "result = CrawlResult(",
 }
 
 

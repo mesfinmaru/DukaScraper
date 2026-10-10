@@ -43,7 +43,15 @@ if APP_ENV == "wsl":
 from app.common.config.settings import settings
 from app.common.job_events import install_job_log_relay, publish_job_stage
 from app.common.logger.logger import setup_logging as _setup_worker_logging
+from app.language.language_filter import filter_language
 from app.pipeline.schemas import AudioTranscriptionRequest, CrawlResult
+from workers.common import (
+    bind_durable_task_lease,
+    handoff_durable_task,
+    start_durable_task_heartbeat,
+    stop_durable_task_heartbeat,
+    unbind_durable_task_lease,
+)
 from app.services.raw_object_store import RawObjectRef, RawObjectStore
 from app.storage.postgres.client import pg_client
 
@@ -295,9 +303,17 @@ async def process_request(
             model=settings.TRANSCRIBE_MODEL,
             content_type=content_type or request.content_type,
         )
+        language_result = filter_language(text, request.language)
+        if not language_result.matches:
+            raise RuntimeError(
+                f"transcript language mismatch: requested={request.language}, "
+                f"detected={language_result.detected_language}, "
+                f"reason={language_result.rejection_reason}"
+            )
 
         result = CrawlResult(
             job_id=request.job_id,
+            task_id=request.task_id,
             item_id=request.item_id,
             url=request.url,
             worker=request.worker_type,
@@ -312,10 +328,9 @@ async def process_request(
             raw_size_bytes=stored_ref.size_bytes if stored_ref else len(payload),
             raw_sha256=stored_ref.sha256 if stored_ref else None,
         )
-        await producer.send_and_wait(
-            PRODUCE_TOPIC,
-            value=result.model_dump_json().encode("utf-8"),
-            key=request.job_id.encode("utf-8"),
+        await handoff_durable_task(
+            producer, task_id=request.task_id, topic=PRODUCE_TOPIC,
+            worker_type="parser", message=result,
         )
         # Mirror the crawl workers' synchronous-extraction bookkeeping. The job
         # finalizer decides "completed" vs "failed" from the presence of a
@@ -347,8 +362,6 @@ async def process_request(
             job_id=request.job_id, url=request.url, stage="site_finished", state="failed",
             detail=f"transcription failed: {str(exc)[:200]}",
         )
-    finally:
-        await pg_client.complete_job_task(request.job_id)
 
 
 async def process_message_safely(
@@ -359,12 +372,38 @@ async def process_message_safely(
     except (json.JSONDecodeError, ValidationError, TypeError) as exc:
         logger.error("Skipping malformed audio request: %s", exc)
         return
+    task_id = request.task_id
+    lease_token = None
+    if task_id:
+        lease_token = await pg_client.claim_durable_job_task(
+            task_id, WORKER_TYPE, settings.JOB_TASK_LEASE_SECONDS
+        )
+        if not lease_token:
+            logger.debug("Skipping already-claimed audio task %s", task_id)
+            return
+    heartbeat = start_durable_task_heartbeat(task_id, lease_token)
+    lease_context = bind_durable_task_lease(lease_token)
+    failed = False
+    cancelled = False
     try:
         await process_request(producer, request)
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
     except Exception as exc:
-        # process_request settles the task itself; this is a last-resort guard.
+        failed = True
         logger.error("[%s] Transcribe task crashed: %s", request.job_id, exc, exc_info=True)
-        await pg_client.complete_job_task(request.job_id)
+    finally:
+        unbind_durable_task_lease(lease_context)
+        await stop_durable_task_heartbeat(heartbeat)
+        if not cancelled:
+            await pg_client.complete_job_task(
+                request.job_id,
+                failed=failed,
+                fail_reason="transcription worker crashed" if failed else None,
+                task_id=task_id,
+                lease_token=lease_token,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -441,7 +480,9 @@ async def main() -> None:
             except TimeoutError:
                 continue
             metrics.record_consumed()
-            task = asyncio.create_task(process_message_safely(producer, message.value))
+            task = health.track_task(
+                asyncio.create_task(process_message_safely(producer, message.value))
+            )
             tasks.add(task)
             task.add_done_callback(_task_done)
     except asyncio.CancelledError:

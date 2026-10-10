@@ -10,6 +10,7 @@ export interface ApiFailure {
 import type {
   AlertsResponse,
   ArticleItemDetail,
+  ConnectivityResponse,
   SiteCredentialStatus,
   BucketItemsResponse,
   BucketOverviewResponse,
@@ -30,6 +31,7 @@ import type {
   MonitoringHealthResponse,
   MonitoringUrlsResponse,
   PerformanceResponse,
+  PrometheusAlertsResponse,
   PrometheusMetricsResponse,
   ResetPasswordResponse,
   ScrapeRequest,
@@ -49,6 +51,7 @@ import type {
   UserInfo,
   UsersListResponse,
   VerifyEmailResponse,
+  VerifyResetCodeResponse,
 } from "./types"
 
 export class ApiError extends Error {
@@ -59,6 +62,25 @@ export class ApiError extends Error {
     this.name = "ApiError"
     this.status = status
   }
+}
+
+// ---- Connectivity copy ------------------------------------------------------
+
+/** Shown when the browser itself has no network. */
+export const NO_CONNECTION_MESSAGE =
+  "No internet connection. Check your network connection and try again."
+
+/** Shown when the API is reachable but the crawler host has no uplink. */
+export const CRAWLER_OFFLINE_MESSAGE =
+  "The crawler has no internet connection. Check the crawler host network access and try again."
+
+/** Shown when the API backend is unreachable, without implying a crawl problem. */
+export const API_UNAVAILABLE_MESSAGE =
+  "The application backend is temporarily unavailable. Please try again shortly."
+
+/** Whether the browser reports itself offline. Unknown environments count as online. */
+export function browserIsOffline(): boolean {
+  return typeof navigator !== "undefined" && navigator.onLine === false
 }
 
 // ---- Global API failure tracker ---------------------------------------------
@@ -289,6 +311,12 @@ async function refreshAccessToken(): Promise<string | null> {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const base = getConfig().apiBaseUrl.replace(/\/+$/, "")
   const token = getSession()?.token
+  // Fail fast when the device has no network: the fetch would reject anyway,
+  // but this names the cause and keeps every action's error consistent.
+  if (browserIsOffline()) {
+    request.__recordFailure?.(path, 0, "No internet connection")
+    throw new ApiError(0, NO_CONNECTION_MESSAGE)
+  }
   let res: Response
   try {
     res = await fetch(base + path, {
@@ -301,10 +329,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     })
   } catch {
     request.__recordFailure?.(path, 0, "API unreachable")
+    if (browserIsOffline()) {
+      throw new ApiError(0, NO_CONNECTION_MESSAGE)
+    }
     const target = base || "http://localhost:8000 (via dev proxy)"
     throw new ApiError(
       0,
-      `Cannot reach the API at ${target}. Check that the backend is running, then open Settings (top-right) and update the API base URL if needed.`,
+      `Cannot reach the API at ${target}. Make sure the backend is running and reachable, then retry.`,
     )
   }
   if (res.status === 401 && !path.startsWith("/health") && !path.endsWith("/auth/login")) {
@@ -388,8 +419,33 @@ function storageExportUrl(bucketKey: string, name: string, format: string): stri
   return `${base}/api/v1/storage/${encodeURIComponent(bucketKey)}/export?${qs.toString()}`
 }
 
+function downloadFilename(response: Response): string | null {
+  const disposition = response.headers.get("Content-Disposition")
+  if (!disposition) return null
+  const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1]
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded)
+    } catch {
+      return encoded
+    }
+  }
+  return disposition.match(/filename="?([^";]+)"?/i)?.[1] ?? null
+}
+
 export const api = {
   health: () => request<{ status: string }>("/health"),
+
+  // ---------- system ----------
+  /**
+   * Whether the crawler host can reach the public internet. Pass force=true to
+   * probe again immediately (bypassing the short server-side cache) so a
+   * user who just reconnected gets a fresh answer at click time.
+   */
+  checkConnectivity: (force = false) =>
+    request<ConnectivityResponse>(
+      `/api/v1/system/connectivity${force ? "?force=true" : ""}`,
+    ),
 
   /** Readiness: 200 when all dependencies are up, 503 (degraded) otherwise. */
   ready: async (): Promise<{ ready: boolean; failed?: string[] }> => {
@@ -508,7 +564,13 @@ export const api = {
       body: JSON.stringify({ email }),
     }),
 
-  /** Step 2 - verify the emailed code and set a new password. */
+  verifyResetCode: (email: string, code: string) =>
+    request<VerifyResetCodeResponse>("/api/v1/auth/verify-reset-code", {
+      method: "POST",
+      body: JSON.stringify({ email, code }),
+    }),
+
+  /** Step 3 - consume the verified code and set a new password. */
   resetPassword: (email: string, code: string, newPassword: string) =>
     request<ResetPasswordResponse>("/api/v1/auth/reset-password", {
       method: "POST",
@@ -531,6 +593,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  /** Re-crawl failed sites *inside* the same job (no new job is created). */
+  resubmitJobSites: (jobId: string, urls: string[]) =>
+    request<{ message: string; job_id: string; resubmitted: number }>(
+      `/api/v1/jobs/${encodeURIComponent(jobId)}/resubmit-failed`,
+      {
+        method: "POST",
+        body: JSON.stringify({ urls }),
+      },
+    ),
 
   triggerBatch: (payload: BatchScrapeRequest) =>
     request<BatchScrapeResponse>("/api/v1/jobs/batch", {
@@ -577,8 +649,15 @@ export const api = {
       { method: "POST" },
     ),
 
-  searchArticles: (q: string, size = 20) =>
-    request<SearchApiResponse>(`/api/v1/articles/search?q=${encodeURIComponent(q)}&size=${size}`),
+  /** Permanently cancel a running/paused job and delete its stored data. */
+  cancelJob: (jobId: string) =>
+    request<{ job_id: string; status: string; message: string }>(
+      `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: "POST" },
+    ),
+
+  searchArticles: (q: string, size = 20, offset = 0) =>
+    request<SearchApiResponse>(`/api/v1/articles/search?q=${encodeURIComponent(q)}&size=${size}&offset=${offset}`),
 
   getJobArticles: (jobId: string) =>
     request<JobArticlesResponse>(`/api/v1/articles/job/${encodeURIComponent(jobId)}`),
@@ -613,6 +692,8 @@ export const api = {
           detected_language: string | null
           sections: Array<{ heading: string; level: number; text: string }>
           content_quality_score: number | null
+          /** True when the API recomputed the score because none was stored. */
+          content_quality_score_derived?: boolean
           structure_valid: boolean | null
         } | null
         raw_html: string | null
@@ -636,52 +717,108 @@ export const api = {
   /**
    * One page of bucket objects.
    *
-   * Paged on the server with a keyset cursor: `after` is the last key of the
-   * previous page. Fetching the whole bucket and paginating in the browser was
-   * the cause of Storage taking up to a minute - 16.5k rows in one 2.1 MB
-   * response, re-downloaded on every refresh. `total` is null while more pages
-   * remain, so the UI shows "Showing X+" rather than claiming an exact count.
+   * Paged on the server with a deterministic keyset cursor. Storage lists are
+   * sorted by last-modified time, so recent/old ordering remains stable across
+   * pages instead of relying on MinIO's lexicographic object-name order.
    */
   listBucketItems: (
     bucketKey: string,
-    prefix = "",
-    opts: { limit?: number; after?: string; job_id?: string; site?: string } = {},
+    opts: {
+      limit?: number
+      offset?: number
+      after?: string
+      job_id?: string
+      site?: string
+      sort_order?: "recent" | "oldest"
+      include_context?: boolean
+    } = {},
   ) => {
     const params = new URLSearchParams()
-    if (prefix) params.set("prefix", prefix)
     if (opts.limit) params.set("limit", String(opts.limit))
+    if (opts.offset) params.set("offset", String(opts.offset))
     if (opts.after) params.set("after", opts.after)
     if (opts.job_id) params.set("job_id", opts.job_id)
     if (opts.site) params.set("site", opts.site)
+    if (opts.sort_order) params.set("sort_order", opts.sort_order)
+    if (opts.include_context) params.set("include_context", "true")
     const qs = params.toString()
     return request<BucketItemsResponse>(
       `/api/v1/storage/${encodeURIComponent(bucketKey)}${qs ? `?${qs}` : ""}`,
     )
   },
 
+  /**
+   * Immediate children of a folder prefix, as folders + files.
+   *
+   * Object names are ``site/job/item``, so the Storage page uses this to walk
+   * exports as a tree (site -> job -> item) rather than paging a flat list.
+   */
+  browseBucket: (
+    bucketKey: string,
+    opts: { prefix?: string; job_id?: string; site?: string; include_context?: boolean } = {},
+  ) => {
+    const params = new URLSearchParams()
+    if (opts.prefix) params.set("prefix", opts.prefix)
+    if (opts.job_id) params.set("job_id", opts.job_id)
+    if (opts.site) params.set("site", opts.site)
+    if (opts.include_context) params.set("include_context", "true")
+    const qs = params.toString()
+    return request<{
+      bucket: string
+      prefix: string
+      folders: Array<{
+        name: string
+        path: string
+        count: number
+        size_bytes: number
+        job_id: string | null
+        last_modified: string | null
+      }>
+      files: Array<{
+        object_name: string
+        name: string
+        size_bytes: number | null
+        last_modified: string | null
+        job_id: string | null
+        site: string
+      }>
+      total_files: number
+      total_folders: number
+    }>(`/api/v1/storage/${encodeURIComponent(bucketKey)}/browse${qs ? `?${qs}` : ""}`)
+  },
+
+  /** Text of a converted object (used to preview gzipped exports as CSV/text). */
+  getStorageExportText: async (bucketKey: string, name: string, format: string): Promise<string> => {
+    const res = await fetch(storageExportUrl(bucketKey, name, format), {
+      headers: (() => {
+        const token = getSession()?.token
+        return token ? { Authorization: `Bearer ${token}` } : undefined
+      })(),
+    })
+    const text = await res.text()
+    if (!res.ok) throw new ApiError(res.status, extractDetail(null, `${res.status} ${res.statusText}`))
+    return text
+  },
+
   /** URL of a single MinIO object (for browser download links). */
   getStorageObjectUrl: storageObjectUrl,
 
-  /** URL of a converted parsed object (pdf/docx/csv/html/txt/json export). */
-  getStorageExportUrl: (bucketKey: string, name: string, format: string) =>
-    storageExportUrl(bucketKey, name, format),
-
-  /** Download several objects as one ZIP archive (blob trigger). */
-  downloadMany: async (bucketKey: string, names: string[], format: string): Promise<Blob> => {
-    const base = getConfig().apiBaseUrl.replace(/\/+$/, "")
-    const token = getSession()?.token
+  /** Download one MinIO object with authenticated fetch for in-app actions. */
+  downloadStorageObject: async (
+    bucketKey: string,
+    name: string,
+  ): Promise<{ blob: Blob; filename: string | null }> => {
     let res: Response
     try {
-      res = await fetch(`${base}/api/v1/storage/${encodeURIComponent(bucketKey)}/download-many`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({ names, format }),
+      const token = getSession()?.token
+      res = await fetch(storageObjectUrl(bucketKey, name), {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       })
     } catch {
-      throw new ApiError(0, "Cannot reach the API. Is the backend running?")
+      throw new ApiError(
+        0,
+        browserIsOffline() ? NO_CONNECTION_MESSAGE : "Cannot reach the API. Is the backend running?",
+      )
     }
     if (!res.ok) {
       const text = await res.text()
@@ -693,7 +830,50 @@ export const api = {
       }
       throw new ApiError(res.status, extractDetail(body, `${res.status} ${res.statusText}`))
     }
-    return res.blob()
+    return { blob: await res.blob(), filename: downloadFilename(res) }
+  },
+
+  /** URL of a converted parsed object (pdf/docx/csv/html/txt/json export). */
+  getStorageExportUrl: (bucketKey: string, name: string, format: string) =>
+    storageExportUrl(bucketKey, name, format),
+
+  /** Download several objects as one ZIP archive (blob trigger). */
+  downloadMany: async (
+    bucketKey: string,
+    names: string[],
+    format: string,
+    prefixes: string[] = [],
+    contextPrefix = "",
+  ): Promise<{ blob: Blob; filename: string | null }> => {
+    const base = getConfig().apiBaseUrl.replace(/\/+$/, "")
+    const token = getSession()?.token
+    let res: Response
+    try {
+      res = await fetch(`${base}/api/v1/storage/${encodeURIComponent(bucketKey)}/download-many`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ names, prefixes, format, context_prefix: contextPrefix }),
+      })
+    } catch {
+      throw new ApiError(
+        0,
+        browserIsOffline() ? NO_CONNECTION_MESSAGE : "Cannot reach the API. Is the backend running?",
+      )
+    }
+    if (!res.ok) {
+      const text = await res.text()
+      let body: unknown = null
+      try {
+        body = JSON.parse(text)
+      } catch {
+        body = null
+      }
+      throw new ApiError(res.status, extractDetail(body, `${res.status} ${res.statusText}`))
+    }
+    return { blob: await res.blob(), filename: downloadFilename(res) }
   },
 
   /** Raw text/JSON content of a single MinIO object (for inline preview). */
@@ -707,7 +887,10 @@ export const api = {
         })(),
       })
     } catch {
-      throw new ApiError(0, "Cannot reach the API. Is the backend running?")
+      throw new ApiError(
+        0,
+        browserIsOffline() ? NO_CONNECTION_MESSAGE : "Cannot reach the API. Is the backend running?",
+      )
     }
     const text = await res.text()
     if (!res.ok) throw new ApiError(res.status, extractDetail(null, `${res.status} ${res.statusText}`))
@@ -743,28 +926,32 @@ export const api = {
     )
   },
 
-  getPerformance: (limit = 25) =>
+  getPerformance: (limit = 100) =>
     request<PerformanceResponse>(`/api/v1/analytics/performance?limit=${limit}`),
 
   getIntelligenceEntities: (limit = 100) =>
     request<EntitySummaryResponse>(`/api/v1/analytics/intelligence/entities?limit=${limit}`),
 
-  searchEntityMentions: (entity: string, limit = 50) =>
+  searchEntityMentions: (entity: string, limit = 100) =>
     request<EntityMentionsResponse>(
       `/api/v1/analytics/intelligence/entities/search?entity=${encodeURIComponent(entity)}&limit=${limit}`,
     ),
 
-  semanticSearch: (q: string, size = 20) =>
+  semanticSearch: (q: string, size = 20, offset = 0) =>
     request<SemanticSearchResponse>(
-      `/api/v1/articles/search/semantic?q=${encodeURIComponent(q)}&size=${size}`,
+      `/api/v1/articles/search/semantic?q=${encodeURIComponent(q)}&size=${size}&offset=${offset}`,
     ),
 
   // ---------- monitoring ----------
-  getMonitoringHealth: () => request<MonitoringHealthResponse>("/api/v1/monitoring/health"),
-
-  getMonitoringUrls: () => request<MonitoringUrlsResponse>("/api/v1/monitoring/urls"),
+  getMonitoringHealth: () => request<MonitoringHealthResponse>("/api/v1/monitoring/health"),  getMonitoringUrls: () => request<MonitoringUrlsResponse>("/api/v1/monitoring/urls"),
 
   getPrometheusMetrics: () => request<PrometheusMetricsResponse>("/api/v1/monitoring/prometheus"),
+
+  /** Prometheus' own alert pipeline (firing + pending), with full detail. */
+  getPrometheusAlerts: () =>
+    request<PrometheusAlertsResponse>("/api/v1/monitoring/prometheus-alerts"),
+
+
 
   /**
    * Absolute origin for the monitoring embed proxy.

@@ -166,19 +166,23 @@ Forced override in `app/pipeline/main.py`: any job with `auto_signup`, `allow_lo
 
 ## 7. End-to-End Flows (exact)
 
-### Flow A — Job Submission (synchronous, request → Kafka)
+### Flow A — Job Submission (durable outbox → Kafka)
 
 1. UI (or external client) `POST /api/v1/jobs/trigger` (`ScrapeRequest`: url, user_id, language, optional `worker_override`, `max_depth`, `recursive_config`, `job_params`).
 2. `submit_crawl_job` (`app/pipeline/main.py`):
    a. **Rules engine** assigns `worker_type` + `assignment_reason` (§5).
    b. Forced DEEP if `job_params` request auth/signup (§5).
    c. `pg_client.ensure_user(user_id)` (auto-normalizes/creates user row).
-   d. `pg_client.create_job(...)` → `jobs` row, `status='pending'`, `job_id=JOB########`. Publishes `job_created` event.
+   d. `pg_client.create_job_with_task(...)` atomically creates the `jobs` row and its `job_tasks` root/outbox row, including the complete serialized request. Publishes `job_created` after commit.
    e. `recursive_config.seed_url` injected + `same_domain_only=True` by default.
-   f. `update_job_status(job_id, 'running')` (event `job_status`).
-   g. `kafka_producer.publish_crawl_request(CrawlRequest)` → **`crawl.requests`** (key=`job_id`).
+   f. The API returns with the job marked running; the dispatcher publishes pending outbox rows to Kafka and retries them when the broker is unavailable.
+   g. Recursive children, escalation, discovery seeds, audio handoffs, and parser output use the same durable task/outbox path.
 3. Response `202` with `job_id`, `assigned_worker`, `assignment_reason`, `kafka_topic`.
    Batch variant `POST /jobs/batch` loops per URL, merging `allow_login/signup/email_verification` + `credential_email` into `job_params`.
+
+### Flow A.1 — Crash Recovery and Task Ownership
+
+`job_tasks` is the durable source of truth for work. Each task stores its UUID, job, topic, worker owner, serialized payload, attempt count, state, lease token, lease expiry, and dispatch timestamp. Job creation and the root task are committed in one PostgreSQL transaction. A dispatcher retries pending or unclaimed work; a worker claims a lease before processing, renews it while active, and settles only with the matching fencing token. Child URLs are deduplicated by parent task and URL, and the task/item IDs remain stable across retries. Crawl work transfers the same task through document transcription and parsing; the job settles only after persisted results and the final Kafka handoff. Expired leases are retried up to `JOB_TASK_MAX_ATTEMPTS`, then recorded as failures. Redis Pub/Sub remains best-effort for realtime events; Compose persists its replay lists with AOF, while PostgreSQL task counts reconcile the UI if history is missing.
 
 ### Flow B — Surface Crawl (HTTP tier)
 
@@ -325,13 +329,15 @@ UI (JobDetail) ◀── WS /api/v1/ws/jobs/JOB######## ◀── Redis duka:job
 
 | Condition | Behavior |
 |---|---|
-| Kafka unavailable at submit | API returns `503` ("Kafka is unavailable") — no job row is created |
+| Kafka unavailable at submit or during a job | The job and task payload are committed in PostgreSQL; the outbox dispatcher keeps retrying and the UI reports queued work |
+| Worker/container killed mid-task | The task lease expires and the dispatcher republishes it; a new worker claims it with a new fencing token |
+| Repeated deterministic task failure | Retries stop at `JOB_TASK_MAX_ATTEMPTS`; the task is settled failed and surfaced in the job failure log |
 | Surface/dark fetch hits 401/403/407/429/451, auth form, bot challenge, empty SPA shell | `escalate_to_deep` → re-publish `CrawlRequest` (retry_count+1, escalation_reason) to `crawl.requests`; deep worker handles it in a browser |
 | retry_count ≥ 3 | Circuit breaker: give up, log; no infinite escalation loop |
 | Page validation failure (terminal) | `publish_crawl_dead_letter` → `crawl.requests.dlq`; crawl_log records reason |
 | Language mismatch / unsupported language | Item marked `needs_review`, **not** exported or LLM-analyzed |
 | Duplicate content | Item rejected at parse time (`DuplicateContentError`), recorded in `content_fingerprints` |
-| Redis down | Job-event publish silently skipped; UI falls back to REST polling; pipeline unaffected |
+| Redis down | Job-event publish is skipped; UI task-state counts come from PostgreSQL and polling continues |
 | Postgres/MinIO/CH/ES down at API boot | Lifespan records `false` per dependency; `/health` stays 200 (liveness), `/ready` returns 503 (readiness) |
 | Deep worker is final escalation tier | No further re-routing; failures surface as job `failed`/`needs_review` with `failure_reason` (`GET /jobs/{job_id}`) |
 | LLM worker item failure | Skipped without ClickHouse insert; item keeps `intelligence_processed=false` |

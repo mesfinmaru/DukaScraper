@@ -32,6 +32,8 @@ RUN pip install --no-cache --force-reinstall "elasticsearch==8.19.2"
 # Copy application code and set ownership
 COPY --chown=duka:duka app/ ./app/
 COPY --chown=duka:duka configs/ ./configs/
+COPY --chown=duka:duka ui/public/duka_logo.png ./ui/public/duka_logo.png
+COPY --chown=duka:duka ui/public/duka_logo_email.png ./ui/public/duka_logo_email.png
 
 USER duka
 

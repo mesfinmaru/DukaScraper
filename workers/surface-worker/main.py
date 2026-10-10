@@ -33,10 +33,18 @@ from app.storage.clickhouse.client import ch_client
 from app.storage.postgres.client import pg_client
 from workers.common import (
     PageProcessingError,
+    HttpPageInteraction,
+    bind_durable_task_lease,
     check_escalation,
+    claim_durable_task_from_message,
     complete_job_task_from_message,
+    enrich_http_page,
     extract_and_queue_children,
     fail_job_from_message,
+    handoff_durable_task,
+    start_durable_task_heartbeat,
+    stop_durable_task_heartbeat,
+    unbind_durable_task_lease,
     wait_while_paused as _wait_while_paused,
 )
 from workers.health import HealthServer
@@ -47,6 +55,7 @@ from app.language.cleaning.cleaner import clean_and_extract_text
 from app.language.language_detection.detector import detect_language_from_text
 from app.services.page_validation_service import PageValidationService
 from app.services.content_ingestion_service import ContentIngestionService, ContentKind
+from app.services.job_task_queue import enqueue_job_task
 from app.services.dead_letter_service import publish_crawl_dead_letter
 from app.services.politeness_service import PolitenessService
 from app.services.raw_object_store import RawObjectStore
@@ -167,19 +176,14 @@ async def escalate_to_deep(producer: AIOKafkaProducer, request: CrawlRequest, re
 
     escalated_request = request.model_copy(
         update={
+            "task_id": None,
+            "parent_task_id": request.task_id,
             "worker_type": "deep",
             "retry_count": request.retry_count + 1,
             "escalation_reason": reason,
         }
     )
-    # Transfer this message's outstanding-task slot to the deep message so the
-    # job cannot complete while the escalated page is still in flight.
-    await pg_client.register_job_tasks(request.job_id, 1)
-    await producer.send_and_wait(
-        CONSUME_TOPIC,
-        value=escalated_request.model_dump_json().encode("utf-8"),
-        key=request.job_id.encode("utf-8"),
-    )
+    await enqueue_job_task(producer, CONSUME_TOPIC, escalated_request, worker_type="deep")
     logger.warning(
         f"Escalated job {request.job_id} ({request.url}) to DEEP worker "
         f"(reason={reason}, retry_count={escalated_request.retry_count})"
@@ -239,7 +243,8 @@ async def _process_request_inner(producer: AIOKafkaProducer, request: CrawlReque
     """Crawl pipeline for one request (called with the job-log tag active)."""
     try:
         url = request.url
-        item_id = await pg_client.allocate_item_id()
+        item_id = request.item_id or await pg_client.allocate_item_id()
+        request.item_id = item_id
         await publish_job_stage(
             job_id=request.job_id, url=url, stage="site_started", state="active",
         )
@@ -388,6 +393,34 @@ async def _process_request_inner(producer: AIOKafkaProducer, request: CrawlReque
 
         validation = PageValidationService.validate(final_url, html, status_code, request.language)
 
+        # Strict language requests are discarded before children are queued or
+        # the page reaches the parser. A mixed-language page is never allowed to
+        # become a partial result under the requested language.
+        datatype = getattr(request, "datatype", "all")
+        language_matches = validation.status != "language_mismatch"
+        if ContentIngestionService.should_skip_html_language_mismatch(
+            language_matches, datatype
+        ):
+            await pg_client.record_crawl_log(
+                request.job_id, item_id, final_url, WORKER_TYPE,
+                validation.reason, "skipped", request.retry_count,
+                details=f"detected={validation.language}; requested={request.language}",
+            )
+            await publish_job_stage(
+                job_id=request.job_id, url=request.url, stage="site_finished",
+                state="passed", detail=f"skipped: {validation.reason}",
+            )
+            logger.info(
+                "[%s] Skipping language mismatch for %s (detected=%s, requested=%s)",
+                request.job_id, request.url, validation.language, request.language,
+            )
+            return
+        if not language_matches:
+            logger.info(
+                "[%s] Traversing %s-language HTML as a %s discovery page",
+                request.job_id, validation.language, datatype,
+            )
+
         # --- ALWAYS publish a CrawlResult for successful fetches ---
         # Validation only affects whether to queue children and the status
         # label.  Discarding fetched content upstream means the job gets
@@ -409,6 +442,49 @@ async def _process_request_inner(producer: AIOKafkaProducer, request: CrawlReque
             logger.info("Hard failure %s: %s", request.url, validation.reason)
             return
 
+        # --- Page interaction: frames, tables, pagination ---
+        # A plain fetch cannot see inside an <iframe> and cannot page through a
+        # listing. Both are handled here without JavaScript: each same-site
+        # frame is fetched and inlined into the document (so its text, links and
+        # tables become ordinary page content), and the next-page URLs found by
+        # the pagination detector are re-admitted into the child queue, where
+        # the generic filter would otherwise have dropped /page/2.
+        interaction = HttpPageInteraction(html=html)
+        if html and settings.PAGE_INTERACTION_ENABLED:
+            try:
+                await publish_job_stage(
+                    job_id=request.job_id, url=url, stage="interaction", state="active",
+                    detail="Resolving frames, tables and pagination",
+                )
+                async with httpx.AsyncClient(
+                    headers=DEFAULT_HEADERS,
+                    follow_redirects=True,
+                    timeout=settings.http_timeout_seconds,
+                    proxy=proxy_url,
+                ) as interaction_client:
+                    interaction = await enrich_http_page(
+                        interaction_client,
+                        final_url or request.url,
+                        html,
+                        headers=DEFAULT_HEADERS,
+                        timeout=settings.http_timeout_seconds,
+                    )
+                html = interaction.html
+                if interaction.frames_scraped or interaction.structured_tables:
+                    logger.info(
+                        "[%s] Interaction: %d frame(s), %d table(s), %d next page(s)",
+                        request.job_id,
+                        interaction.frames_scraped,
+                        len(interaction.structured_tables),
+                        len(interaction.pagination_urls),
+                    )
+            except Exception as interaction_err:
+                # Never fail a page because its frames or pager were unreadable.
+                logger.debug(
+                    "[%s] Interaction pass failed (non-fatal): %s",
+                    request.job_id, interaction_err,
+                )
+
         # Queue children for all non-failed pages (homepages, valid, needs_review)
         extracted_links, queued_count, skipped_count = [], 0, 0
         if html and validation.reason != "homepage":
@@ -418,6 +494,7 @@ async def _process_request_inner(producer: AIOKafkaProducer, request: CrawlReque
                 html=html,
                 consume_topic=CONSUME_TOPIC,
                 redis_url=settings.REDIS_URL,
+                pagination_urls=interaction.pagination_urls,
             )
         elif validation.reason == "homepage":
             # Homepage: queue children but also publish the homepage content
@@ -427,11 +504,33 @@ async def _process_request_inner(producer: AIOKafkaProducer, request: CrawlReque
                 html=html,
                 consume_topic=CONSUME_TOPIC,
                 redis_url=settings.REDIS_URL,
+                pagination_urls=interaction.pagination_urls,
             )
             logger.info(
                 "Homepage %s: publishing content + queued %d children",
                 request.url, queued_count,
             )
+
+        # --- Datatype enforcement ---
+        # A restricted crawl (e.g. audio only) must not capture ordinary pages.
+        # The page was still traversed above for links that DO match, so
+        # rejecting it here loses no reachable content.
+        datatype = getattr(request, "datatype", "all")
+        if not ContentIngestionService.accepts_datatype(ContentKind.HTML, datatype):
+            await pg_client.record_crawl_log(
+                request.job_id, item_id, final_url, WORKER_TYPE,
+                "datatype_filtered", "skipped", request.retry_count,
+                details=f"html not wanted for datatype '{datatype}'",
+            )
+            await publish_job_stage(
+                job_id=request.job_id, url=url, stage="site_finished",
+                state="passed", detail=f"skipped: not {datatype}",
+            )
+            logger.info(
+                "[%s] Not capturing %s (html) — datatype=%s",
+                request.job_id, request.url, datatype,
+            )
+            return
 
         # Truncate very large HTML to avoid Kafka MessageSizeTooLargeError
         MAX_HTML_BYTES = 500_000  # ~500 KB
@@ -458,6 +557,15 @@ async def _process_request_inner(producer: AIOKafkaProducer, request: CrawlReque
             duplicate_links_skipped=skipped_count,
             was_escalated=request.retry_count > 0,
             escalation_reason=request.escalation_reason,
+            structured_tables=interaction.structured_tables,
+            frames_scraped=interaction.frames_scraped,
+            pagination={
+                "kind": interaction.pagination.get("kind", "none"),
+                "page_param": interaction.pagination.get("page_param"),
+                "next_urls": interaction.pagination_urls,
+                "count": len(interaction.pagination_urls),
+            } if interaction.pagination else {},
+            search_forms=interaction.search_forms,
         )
 
         # --- Store content fingerprint for deduplication ---
@@ -515,12 +623,10 @@ async def _process_request_inner(producer: AIOKafkaProducer, request: CrawlReque
             except Exception as fp_err:
                 logger.debug("Fingerprint storage failed (non-fatal): %s", fp_err)
 
-        payload_bytes = result.model_dump_json().encode("utf-8")
-
-        await producer.send_and_wait(
-            PRODUCE_TOPIC,
-            value=payload_bytes,
-            key=request.job_id.encode("utf-8"),
+        result.task_id = request.task_id
+        await handoff_durable_task(
+            producer, task_id=request.task_id, topic=PRODUCE_TOPIC,
+            worker_type="parser", message=result,
         )
         await pg_client.record_crawl_log(request.job_id, item_id, final_url, WORKER_TYPE, validation.reason, validation.status, request.retry_count)
         await publish_job_stage(
@@ -562,6 +668,25 @@ async def process_non_html_content(
     audio is handed off to the transcribe-worker so a slow transcription can
     never block this worker. Shared by all three crawl workers.
     """
+    datatype = getattr(request, "datatype", "all")
+    if not ContentIngestionService.accepts_datatype(kind, datatype):
+        # The job only wants a different content type; skip this payload rather
+        # than ingest/capture something it did not ask for.
+        await pg_client.record_crawl_log(
+            request.job_id, item_id, request.url, WORKER_TYPE,
+            "datatype_filtered", "skipped", request.retry_count,
+            details=f"{kind.value} not wanted for datatype '{datatype}'",
+        )
+        await publish_job_stage(
+            job_id=request.job_id, url=request.url, stage="site_finished",
+            state="passed", detail=f"skipped: not {datatype}",
+        )
+        logger.info(
+            "[%s] Skipping %s (%s) — datatype=%s",
+            request.job_id, request.url, kind.value, datatype,
+        )
+        return
+
     await publish_job_stage(
         job_id=request.job_id, url=request.url, stage="fetching", state="active",
         detail=f"non_html:{kind.value}",
@@ -624,6 +749,7 @@ async def process_non_html_content(
 
     result = CrawlResult(
         job_id=request.job_id,
+        task_id=request.task_id,
         item_id=item_id,
         url=ingestion.final_url,
         worker=WORKER_TYPE,
@@ -639,10 +765,9 @@ async def process_non_html_content(
         raw_size_bytes=raw_ref.size_bytes if raw_ref else None,
         raw_sha256=raw_ref.sha256 if raw_ref else None,
     )
-    await producer.send_and_wait(
-        PRODUCE_TOPIC,
-        value=result.model_dump_json().encode("utf-8"),
-        key=request.job_id.encode("utf-8"),
+    await handoff_durable_task(
+        producer, task_id=request.task_id, topic=PRODUCE_TOPIC,
+        worker_type="parser", message=result,
     )
     await pg_client.record_crawl_log(
         request.job_id, item_id, ingestion.final_url, WORKER_TYPE,
@@ -670,11 +795,19 @@ async def process_message_safely(producer: AIOKafkaProducer, message_value: byte
     settling message carries ``failed=True`` so the last task cannot complete
     a job that actually crashed.
     """
+    task_id, lease_token = await claim_durable_task_from_message(message_value, WORKER_TYPE)
+    if task_id and not lease_token:
+        logger.debug("Skipping already-claimed durable task %s", task_id)
+        return
+    heartbeat = start_durable_task_heartbeat(task_id, lease_token)
+    lease_context = bind_durable_task_lease(lease_token)
     failed_reason: str | None = None
+    cancelled = False
     try:
         async with semaphore:
             await process_request(producer, message_value)
     except asyncio.CancelledError:
+        cancelled = True
         raise
     except Exception as exc:
         logger.error("Unhandled exception in surface worker task: %s", exc, exc_info=True)
@@ -685,12 +818,16 @@ async def process_message_safely(producer: AIOKafkaProducer, message_value: byte
             failed_reason,
         )
     finally:
-        await complete_job_task_from_message(
-            message_value,
-            worker_type=WORKER_TYPE,
-            failed=failed_reason is not None,
-            fail_reason=failed_reason,
-        )
+        unbind_durable_task_lease(lease_context)
+        await stop_durable_task_heartbeat(heartbeat)
+        if not cancelled:
+            await complete_job_task_from_message(
+                message_value,
+                worker_type=WORKER_TYPE,
+                failed=failed_reason is not None,
+                fail_reason=failed_reason,
+                lease_token=lease_token,
+            )
 
 
 async def main():
@@ -742,7 +879,9 @@ async def main():
             logger.debug("Received message from topic '%s' (partition=%s, offset=%s)",
                          CONSUME_TOPIC, msg.partition, msg.offset)
             task_ctx = contextvars.copy_context()
-            asyncio.create_task(process_message_safely(producer, msg.value), context=task_ctx)
+            health.track_task(
+                asyncio.create_task(process_message_safely(producer, msg.value), context=task_ctx)
+            )
     except asyncio.CancelledError:
         logger.info("Surface worker cancellation requested.")
     finally:

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { useParams, useNavigate, useSearchParams } from "react-router-dom"
-import { ArrowLeft, Download, Eye, Search, ShieldCheck } from "lucide-react"
+import { ArrowLeft, ChevronDown, ChevronRight, Download, Eye, Search, ShieldCheck } from "lucide-react"
 import { api, ApiError } from "../api"
 import { cn, formatDateTime } from "../utils"
 import {
@@ -13,6 +13,55 @@ import {
 import { useAutoRefresh } from "../useAutoRefresh"
 
 type TabKey = "metadata" | "content"
+
+/**
+ * Quality meter on an article card.
+ *
+ * Rendered for EVERY item, not just the ones that happen to carry a score:
+ * deep-tier items used to store no score at all, so the bar silently
+ * disappeared on some cards and stayed on others, which read like the list
+ * was half-broken. Items with no text to score (a missing MinIO object) show a
+ * dash and an empty track so the column keeps one shape down the list.
+ *
+ * `derived` marks a score the API recomputed from the stored text because the
+ * worker did not persist one; the tooltip says so rather than passing it off
+ * as the recorded value.
+ */
+function QualityMeter({ score, derived }: { score?: number | null; derived?: boolean }) {
+  const has = typeof score === "number" && Number.isFinite(score)
+  const pct = has ? Math.min(100, Math.max(0, score * 100)) : 0
+  return (
+    <div className="w-40">
+      <div className="mb-1 flex justify-between text-[10px] text-slate-500">
+        <span>Quality</span>
+        <span
+          className="font-mono text-slate-300"
+          title={derived ? "Recomputed from the stored text" : undefined}
+        >
+          {has ? `${pct.toFixed(1)}%` : "—"}
+          {has && derived ? "*" : ""}
+        </span>
+      </div>
+      <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
+        <div
+          className={cn(
+            "h-full rounded-full transition-all duration-500",
+            score != null && score > 0.7 ? "bg-emerald-500" :
+            score != null && score > 0.3 ? "bg-amber-500" : "bg-rose-500",
+          )}
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+    </div>
+  )
+}
+
+/** Quality score as a percentage label; an em dash when nothing could be scored. */
+function qualityLabel(score?: number | null): string {
+  return typeof score === "number" && Number.isFinite(score)
+    ? `${(Math.min(100, Math.max(0, score * 100))).toFixed(1)}%`
+    : "—"
+}
 
 /** Object name for an s3://bucket/prefix/key path (used as a download fallback). */
 function storageObjectName(path: string | null | undefined): string {
@@ -50,6 +99,8 @@ type JobSummary = {
       detected_language: string | null
       sections: Array<{ heading: string; level: number; text: string }>
       content_quality_score: number | null
+      /** True when the API recomputed the score because none was stored. */
+      content_quality_score_derived?: boolean
       structure_valid: boolean | null
     } | null
     raw_html: string | null
@@ -62,48 +113,108 @@ export default function JobArticles() {
   const navigate = useNavigate()
   const [summary, setSummary] = useState<JobSummary | null>(null)
   const [loading, setLoading] = useState(true)
+  const [downloadBusy, setDownloadBusy] = useState(false)
+  const [downloadError, setDownloadError] = useState<string | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
-  const [pageCount, setPageCount] = useState(1)
   const [error, setError] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<TabKey>("content")
   const [viewer, setViewer] = useState<{ item: JobSummary["items"][0]; type: "parsed" | "raw" } | null>(null)
+  /**
+   * Section lists start COLLAPSED: the heading bar shows how many sections an
+   * item has and one click expands the full text. Keeps a long article list
+   * scannable instead of a wall of text.
+   */
+  const [openSections, setOpenSections] = useState<Set<string>>(new Set())
+
+  const toggleSections = (itemId: string) => {
+    setOpenSections((prev) => {
+      const next = new Set(prev)
+      if (next.has(itemId)) next.delete(itemId)
+      else next.add(itemId)
+      return next
+    })
+  }
 
   const filterItemId = searchParams.get("itemId")
 
-  const PAGE_SIZE = 10
+  //: The server caps one summary response at 50 items and embeds each item's
+  //: full parsed text, so pages are requested at that size and stitched
+  //: together client-side instead of asking for one oversized response.
+  const PAGE_SIZE = 100
+  const [limit, setLimit] = useState(PAGE_SIZE)
+  /** Item whose deep-link walk already ran; see the comment inside `load`. */
+  const resolvedItemRef = useRef<string | null>(null)
+  /** Monotonic request id: a slow poll must not overwrite a newer response. */
+  const loadSeq = useRef(0)
 
   const load = useCallback(async () => {
     if (!jobId) return
-    setLoading(true)
+    const seq = ++loadSeq.current
     try {
       // Re-request everything the user has already asked to see, rather than
-      // just the first page: this list is polled for live updates, and
-      // fetching offset 0 only would throw away the pages they loaded.
-      const res = await api.getJobSummary(jobId, {
-        limit: PAGE_SIZE * pageCount,
-        offset: 0,
+      // just offset 0: this list is polled for live updates, and a single
+      // request would silently drop the pages they loaded.
+      const pages = Math.max(1, Math.ceil(limit / PAGE_SIZE))
+      const results = await Promise.all(
+        Array.from({ length: pages }, (_, i) =>
+          api.getJobSummary(jobId, { limit: PAGE_SIZE, offset: i * PAGE_SIZE }),
+        ),
+      )
+      const total = results[0]?.total ?? 0
+      const items = results.flatMap((res) => res.items)
+
+      // Deep link to one item (from search or analytics): page forward until
+      // it is loaded, so the page lands on that item's content instead of
+      // claiming it does not exist. Runs once per item — repeating the walk on
+      // every poll tick would re-download the whole job forever.
+      const deepLinkKey = filterItemId ? `${jobId}:${filterItemId}` : null
+      if (deepLinkKey && resolvedItemRef.current !== deepLinkKey) {
+        while (
+          items.length < total &&
+          !items.some((item) => item.item_id === filterItemId)
+        ) {
+          const next = await api.getJobSummary(jobId, {
+            limit: PAGE_SIZE,
+            offset: items.length,
+          })
+          if (!next.items.length) break
+          items.push(...next.items)
+        }
+        resolvedItemRef.current = deepLinkKey
+        // Hold on to the wider window so the poller keeps re-reading it.
+        if (items.length > limit) setLimit(items.length)
+      }
+
+      if (seq !== loadSeq.current) return
+      setSummary({
+        job_id: jobId,
+        total,
+        items,
+        has_more: items.length < total,
       })
-      setSummary(res)
       setError(null)
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : "Could not load the results.")
-      setSummary(null)
+      if (seq === loadSeq.current) {
+        setError(e instanceof ApiError ? e.message : "Could not load the results.")
+      }
     } finally {
-      setLoading(false)
+      // Clear here rather than in an effect watching `summary`: the flag must
+      // reset on the response that actually answered the request, otherwise
+      // the button stays stuck on "Loading..." forever.
+      if (seq === loadSeq.current) {
+        setLoading(false)
+        setLoadingMore(false)
+      }
     }
-  }, [jobId, pageCount])
+  }, [filterItemId, jobId, limit])
 
   // The summary endpoint is paged server-side: it embeds parsed text per item,
   // so an unpaged call returned megabytes and the list appeared truncated.
   const loadMore = useCallback(() => {
     if (loadingMore) return
     setLoadingMore(true)
-    setPageCount((p) => p + 1)
+    setLimit((l) => l + PAGE_SIZE)
   }, [loadingMore])
-
-  useEffect(() => {
-    if (!loadingMore) setLoadingMore(false)
-  }, [summary, loadingMore])
 
   useEffect(() => {
     void load()
@@ -113,7 +224,38 @@ export default function JobArticles() {
   useAutoRefresh({ load })
 
   const openViewer = (item: JobSummary["items"][0], type: "parsed" | "raw") => {
+    setDownloadError(null)
     setViewer({ item, type })
+  }
+
+  const downloadViewedObject = async () => {
+    if (!viewer) return
+    const bucketKey = viewer.type === "parsed" ? "parsed" : "raw"
+    const name = viewer.type === "parsed"
+      ? viewer.item.parsed_object ?? storageObjectName(viewer.item.parsed_json_path)
+      : viewer.item.raw_object ?? storageObjectName(viewer.item.raw_html_path)
+    if (!name) {
+      setDownloadError("No stored file is available for this item.")
+      return
+    }
+
+    setDownloadBusy(true)
+    setDownloadError(null)
+    try {
+      const { blob, filename } = await api.downloadStorageObject(bucketKey, name)
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement("a")
+      link.href = url
+      link.download = filename ?? `${viewer.item.item_id}.${viewer.type === "raw" ? "html" : "json"}`
+      document.body.append(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (error) {
+      setDownloadError(error instanceof Error ? error.message : "Could not download this file.")
+    } finally {
+      setDownloadBusy(false)
+    }
   }
 
   const filteredItems = filterItemId
@@ -126,7 +268,7 @@ export default function JobArticles() {
     <div>
       <PageHeader
         title="Job Articles"
-        description={summary ? (filterItemId ? `Viewing ${filterItemId} from ${summary.total} item(s)` : `Parsed content for ${summary.total} item(s)`) : "Loading..."}
+        description={summary ? `${summary.total} items` : undefined}
         actions={
           <>
             {filterItemId && (
@@ -243,26 +385,10 @@ export default function JobArticles() {
                         </div>
                       </div>
                       <div className="flex flex-col items-end gap-1">
-                        {Number.isFinite(item.parsed_content?.content_quality_score) && (
-                          <div className="w-40">
-                            <div className="mb-1 flex justify-between text-[10px] text-slate-500">
-                              <span>Quality</span>
-                              <span className="font-mono text-slate-300">
-                                {((item.parsed_content!.content_quality_score as number) * 100).toFixed(1)}%
-                              </span>
-                            </div>
-                            <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
-                              <div
-                                className={cn(
-                                  "h-full rounded-full transition-all duration-500",
-                                  (item.parsed_content!.content_quality_score as number) > 0.7 ? "bg-emerald-500" :
-                                  (item.parsed_content!.content_quality_score as number) > 0.3 ? "bg-amber-500" : "bg-rose-500"
-                                )}
-                                style={{ width: `${Math.min(100, Math.max(0, (item.parsed_content!.content_quality_score as number) * 100))}%` }}
-                              />
-                            </div>
-                          </div>
-                        )}
+                        <QualityMeter
+                          score={item.parsed_content?.content_quality_score}
+                          derived={item.parsed_content?.content_quality_score_derived}
+                        />
                       </div>
                     </div>
 
@@ -277,18 +403,38 @@ export default function JobArticles() {
 
                     {item.parsed_content?.sections && item.parsed_content.sections.length > 0 && (
                       <div className="mt-4">
-                        <h5 className="mb-2 text-xs font-semibold tracking-wider text-slate-500 uppercase">Sections ({item.parsed_content.sections.length})</h5>
-                        <div className="space-y-2">
-                          {item.parsed_content.sections.map((section, si) => (
-                            <div key={si} className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-                              <h6 className="mb-1 font-semibold text-sm text-slate-200">
-                                {section.heading}
-                                <span className="ml-2 text-[10px] font-normal text-slate-500">(H{section.level})</span>
-                              </h6>
-                              <p className="text-xs text-slate-300 line-clamp-3">{section.text}</p>
-                            </div>
-                          ))}
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => toggleSections(item.item_id)}
+                          aria-expanded={openSections.has(item.item_id)}
+                          title={openSections.has(item.item_id) ? "Hide sections" : "Show sections"}
+                          className="mb-2 flex w-full cursor-pointer items-center gap-1.5 rounded text-left text-xs font-semibold tracking-wider text-slate-500 uppercase transition hover:text-slate-300"
+                        >
+                          {openSections.has(item.item_id) ? (
+                            <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                          )}
+                          Sections ({item.parsed_content.sections.length})
+                          <span className="ml-1 font-normal normal-case text-slate-600">
+                            {openSections.has(item.item_id) ? "— click to collapse" : "— click to expand"}
+                          </span>
+                        </button>
+                        {openSections.has(item.item_id) && (
+                          <div className="space-y-2">
+                            {item.parsed_content.sections.map((section, si) => (
+                              <div key={si} className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                                <h6 className="mb-1 font-semibold text-sm text-slate-200">
+                                  {section.heading}
+                                  <span className="ml-2 text-[10px] font-normal text-slate-500">(H{section.level})</span>
+                                </h6>
+                                {/* Full section text — truncating to a few lines
+                                    hid the very content this page exists to show. */}
+                                <p className="text-xs leading-relaxed whitespace-pre-wrap text-slate-300">{section.text}</p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -299,7 +445,7 @@ export default function JobArticles() {
 
           {activeTab === "metadata" && (
             <div className="card table-scroll">
-              <table className="w-full min-w-[800px]">
+              <table className="w-full min-w-[880px]">
                 <thead className="bg-slate-900/40">
                   <tr>
                     <th className="px-5 py-3 text-left text-xs font-semibold tracking-wider text-slate-500 uppercase">Item ID</th>
@@ -308,6 +454,7 @@ export default function JobArticles() {
                     <th className="px-5 py-3 text-left text-xs font-semibold tracking-wider text-slate-500 uppercase">Title</th>
                     <th className="px-5 py-3 text-left text-xs font-semibold tracking-wider text-slate-500 uppercase">Published</th>
                     <th className="px-5 py-3 text-left text-xs font-semibold tracking-wider text-slate-500 uppercase">Chars / Words</th>
+                    <th className="px-5 py-3 text-left text-xs font-semibold tracking-wider text-slate-500 uppercase">Quality</th>
                     <th className="px-5 py-3 text-left text-xs font-semibold tracking-wider text-slate-500 uppercase">Parsed At</th>
                     <th className="px-5 py-3 text-left text-xs font-semibold tracking-wider text-slate-500 uppercase">Status</th>
                     <th className="w-24 px-5 py-3" />
@@ -327,6 +474,17 @@ export default function JobArticles() {
                       <td data-label="Published" className="px-5 py-3 text-xs whitespace-nowrap text-slate-500">{item.publish_date || "—"}</td>
                       <td data-label="Chars / Words" className="px-5 py-3 text-xs text-slate-400">
                         {item.character_count?.toLocaleString()} / {item.word_count?.toLocaleString()}
+                      </td>
+                      <td
+                        data-label="Quality"
+                        className="px-5 py-3 font-mono text-xs whitespace-nowrap text-slate-300"
+                        title={
+                          item.parsed_content?.content_quality_score_derived
+                            ? "Recomputed from the stored text"
+                            : undefined
+                        }
+                      >
+                        {qualityLabel(item.parsed_content?.content_quality_score)}
                       </td>
                       <td data-label="Parsed At" className="px-5 py-3 text-xs whitespace-nowrap text-slate-500">{formatDateTime(item.parsed_at)}</td>
                       <td data-label="Status" className="px-5 py-3">
@@ -364,7 +522,7 @@ export default function JobArticles() {
           {filteredItems.length === 0 && (
             <EmptyState
               title={filterItemId ? `No item ${filterItemId} found` : "No parsed items for this job"}
-              hint={filterItemId ? "The requested item may not have parsed content yet." : "The parser worker may not have processed this job yet."}
+              hint={filterItemId ? "No parsed content for this item." : "No parsed items yet."}
               icon={<Search className="h-8 w-8" />}
             />
           )}
@@ -400,25 +558,17 @@ export default function JobArticles() {
                   {viewer.type}
                 </span>
               </div>
-              <a
-                href={
-                  viewer.type === "parsed"
-                    ? api.getStorageObjectUrl(
-                        "parsed",
-                        viewer.item.parsed_object ?? storageObjectName(viewer.item.parsed_json_path),
-                      )
-                    : api.getStorageObjectUrl(
-                        "raw",
-                        viewer.item.raw_object ?? storageObjectName(viewer.item.raw_html_path),
-                      )
-                }
-                download
+              <button
+                type="button"
+                onClick={() => void downloadViewedObject()}
+                disabled={downloadBusy}
                 className="btn-primary px-3 py-1.5 text-xs"
               >
-                <Download className="h-3.5 w-3.5" />
-                Download
-              </a>
+                <Download className={cn("h-3.5 w-3.5", downloadBusy && "animate-pulse")} />
+                {downloadBusy ? "Downloading..." : "Download"}
+              </button>
             </div>
+            {downloadError && <ErrorBanner message={downloadError} />}
             <pre className="max-h-[60vh] overflow-auto rounded-lg border border-slate-800 bg-slate-950/80 p-4 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap text-slate-300">
               {viewer.type === "parsed" && viewer.item.parsed_content
                 ? JSON.stringify(viewer.item.parsed_content, null, 2)

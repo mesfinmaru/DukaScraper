@@ -776,6 +776,7 @@ class LinkExtractionService:
         same_domain_as: str | None = None,
         include_subdomains: bool = True,
         path_prefix: str | None = None,
+        path_prefix_aliases: list[str] | None = None,
     ) -> list[str]:
         """
         Filter extracted links based on whitelist patterns and domain blocklist.
@@ -860,13 +861,18 @@ class LinkExtractionService:
                 # Path-prefix scoping: keep the crawler within the seed URL's
                 # directory tree.  E.g. seed bbc.com/amharic keeps only links
                 # whose path starts with /amharic/ (or equals /amharic).
-                if path_prefix:
+                if path_prefix or path_prefix_aliases:
                     link_path = (parsed.path or "/").rstrip("/")
-                    # Ensure boundary match: /amharic must NOT match /amharic-news
-                    pp = path_prefix.rstrip("/")
-                    if link_path != pp and not link_path.startswith(pp + "/"):
+                    # Ensure boundary match: /amharic must NOT match /amharic-news.
+                    prefixes = [path_prefix, *(path_prefix_aliases or [])]
+                    if not any(
+                        prefix
+                        and (link_path == prefix.rstrip("/")
+                             or link_path.startswith(prefix.rstrip("/") + "/"))
+                        for prefix in prefixes
+                    ):
                         logger.debug(
-                            f"Filtered out {link} (path '{link_path}' not under prefix '{pp}')"
+                            f"Filtered out {link} (path '{link_path}' outside crawl prefixes)"
                         )
                         continue
 

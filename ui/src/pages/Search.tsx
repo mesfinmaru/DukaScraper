@@ -1,9 +1,9 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import type { FormEvent } from "react"
 import { Link } from "react-router-dom"
 import { Braces, ExternalLink, FileSearch, Loader2, Search as SearchIcon, Sparkles } from "lucide-react"
 import { api, ApiError } from "../api"
-import type { SearchApiResponse, SearchDoc, SemanticSearchResponse } from "../types"
+import type { SearchDoc, SemanticSearchResponse } from "../types"
 import { cn, formatDateTime, formatNumber, highlightText, languageLabel } from "../utils"
 import { EmptyState, ErrorBanner, LoadingBlock, PageHeader } from "../components/ui"
 
@@ -53,12 +53,30 @@ function ResultCard({ doc, tokens }: { doc: SearchDoc; tokens: string[] }) {
 
   const snippet = excerpt(body, tokens)
 
+  // A search hit carries both ids, so the card can open the same full parsed
+  // article the Job Articles page shows (its `?itemId=` filter selects the one
+  // item). Without a job we cannot build that route, so the card stays static.
+  const fullContentTo =
+    jobId && itemId
+      ? `/jobs/${encodeURIComponent(jobId)}/articles?itemId=${encodeURIComponent(itemId)}`
+      : null
+
   return (
     <article className="card p-5 transition hover:border-slate-700">
       <div className="mb-1.5 flex items-start justify-between gap-4">
-        <h3 className="text-base leading-snug font-semibold text-sky-200">
-          {highlightText(title, tokens)}
-        </h3>
+        {fullContentTo ? (
+          <Link
+            to={fullContentTo}
+            title="Open the full parsed article"
+            className="text-base leading-snug font-semibold text-sky-200 hover:text-sky-100 hover:underline"
+          >
+            {highlightText(title, tokens)}
+          </Link>
+        ) : (
+          <h3 className="text-base leading-snug font-semibold text-sky-200">
+            {highlightText(title, tokens)}
+          </h3>
+        )}
         {url && (
           <a
             href={url}
@@ -106,18 +124,33 @@ function ResultCard({ doc, tokens }: { doc: SearchDoc; tokens: string[] }) {
         )}
         {chars !== null && <span>{formatNumber(chars)} chars</span>}
         {createdAt && <span>{formatDateTime(createdAt)}</span>}
+        {fullContentTo && (
+          <Link
+            to={fullContentTo}
+            className="ml-auto inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-sky-400 transition hover:bg-sky-500/20"
+          >
+            <FileSearch className="h-3 w-3" />
+            View full content
+          </Link>
+        )}
       </div>
     </article>
   )
 }
 
 function SemanticResultCard({ result }: { result: SemanticSearchResponse["results"][number] }) {
+  const title = result.title || result.summary || "(untitled article)"
   return (
     <article className="card p-5 transition hover:border-slate-700">
       <div className="mb-1.5 flex items-start justify-between gap-4">
-        <h3 className="text-base leading-snug font-semibold text-sky-200">
-          {result.summary || "(no summary)"}
-        </h3>
+        <div>
+          <h3 className="text-base leading-snug font-semibold text-sky-200">{title}</h3>
+          {result.summary && result.summary !== title && (
+            <p className="mt-2 text-sm leading-relaxed break-words whitespace-pre-line text-slate-400">
+              {result.summary}
+            </p>
+          )}
+        </div>
         {result.url && (
           <a
             href={result.url}
@@ -132,6 +165,14 @@ function SemanticResultCard({ result }: { result: SemanticSearchResponse["result
       </div>
       <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-slate-800/70 pt-3 text-[11px] text-slate-500">
         {result.item_id && <span className="font-mono">{result.item_id}</span>}
+        {result.job_id && (
+          <Link
+            to={`/jobs/${encodeURIComponent(result.job_id)}`}
+            className="font-mono text-indigo-400 hover:text-indigo-300 hover:underline"
+          >
+            {result.job_id}
+          </Link>
+        )}
         {result.language && (
           <span className="rounded-full border border-slate-700 px-2 py-0.5 text-slate-400">
             {languageLabel(result.language)}
@@ -142,49 +183,180 @@ function SemanticResultCard({ result }: { result: SemanticSearchResponse["result
             {result.category.replace(/_/g, " ")}
           </span>
         )}
-        <span className="rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-emerald-300">
-          {(result.score * 100).toFixed(1)}% match
+        <span
+          className="rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-emerald-300"
+          title="Vector cosine similarity, not a percentage of identical content or a probability."
+        >
+          {(result.score * 100).toFixed(1)}% similarity
         </span>
+        {result.full_content_url && (
+          <Link
+            to={result.full_content_url}
+            className="ml-auto inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-sky-400 transition hover:bg-sky-500/20"
+          >
+            <FileSearch className="h-3 w-3" />
+            View full content
+          </Link>
+        )}
       </div>
     </article>
   )
 }
 
+function numberedPages(total: number, current: number): Array<number | "ellipsis-left" | "ellipsis-right"> {
+  if (total <= 9) return Array.from({ length: total }, (_, page) => page)
+  const start = Math.max(0, Math.min(current - 4, total - 9))
+  const end = start + 9
+  const pages: Array<number | "ellipsis-left" | "ellipsis-right"> = []
+  if (start > 0) {
+    pages.push(0)
+    if (start > 1) pages.push("ellipsis-left")
+  }
+  for (let page = start; page < end; page++) pages.push(page)
+  if (end < total) {
+    if (end < total - 1) pages.push("ellipsis-right")
+    pages.push(total - 1)
+  }
+  return pages
+}
+
+interface SearchBatch {
+  keyword: SearchDoc[]
+  semantic: SemanticSearchResponse["results"]
+  page: number
+  offset: number
+  total: number
+  totalExact: boolean
+  hasMore: boolean
+}
+
 export default function Search() {
   const [input, setInput] = useState("")
-  const [size, setSize] = useState(20)
+  const [size, setSize] = useState(50)
   const [mode, setMode] = useState<"keyword" | "semantic">("keyword")
   const [query, setQuery] = useState<string | null>(null)
-  const [data, setData] = useState<SearchApiResponse | null>(null)
-  const [semantic, setSemantic] = useState<SemanticSearchResponse | null>(null)
+  const [batches, setBatches] = useState<SearchBatch[]>([])
+  const [activePage, setActivePage] = useState(0)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const requestId = useRef(0)
+  const debounceTimer = useRef<number | null>(null)
+  const sizeRef = useRef(size)
+  sizeRef.current = size
 
-  const runSearch = async (e?: FormEvent) => {
-    e?.preventDefault()
-    const q = input.trim()
-    if (!q) return
+  const executeSearch = async (
+    q: string,
+    searchMode = mode,
+    resultSize = size,
+    offset = 0,
+  ) => {
+    const currentRequest = ++requestId.current
+    const page = Math.floor(offset / resultSize)
     setQuery(q)
     setLoading(true)
     setError(null)
-    setData(null)
-    setSemantic(null)
     try {
-      if (mode === "semantic") {
-        setSemantic(await api.semanticSearch(q, size))
+      if (searchMode === "semantic") {
+        const result = await api.semanticSearch(q, resultSize, offset)
+        if (currentRequest === requestId.current) {
+          const nextPage = {
+            keyword: [],
+            semantic: result.results,
+            page,
+            offset: result.offset,
+            total: result.total,
+            totalExact: result.total_exact,
+            hasMore: result.has_more,
+          }
+          setBatches((previous) => [...previous.filter((item) => item.page !== page), nextPage].sort((a, b) => a.page - b.page))
+          setActivePage(page)
+        }
       } else {
-        setData(await api.searchArticles(q, size))
+        const result = await api.searchArticles(q, resultSize, offset)
+        if (currentRequest === requestId.current) {
+          const nextPage = {
+            keyword: result.results,
+            semantic: [],
+            page,
+            offset: result.offset,
+            total: result.total,
+            totalExact: result.total_exact,
+            hasMore: result.has_more,
+          }
+          setBatches((previous) => [...previous.filter((item) => item.page !== page), nextPage].sort((a, b) => a.page - b.page))
+          setActivePage(page)
+        }
       }
     } catch (err) {
-      if (err instanceof ApiError && err.status === 503 && mode === "semantic") {
-        setError("Smart search is unavailable. Try a normal word search.")
-      } else {
-        setError(err instanceof Error ? err.message : "Search failed.")
+      if (currentRequest === requestId.current) {
+        if (err instanceof ApiError && err.status === 503 && searchMode === "semantic") {
+          setError("Smart search is unavailable. Try a normal word search.")
+        } else {
+          setError(err instanceof Error ? err.message : "Search failed.")
+        }
       }
     } finally {
-      setLoading(false)
+      if (currentRequest === requestId.current) {
+        setLoading(false)
+      }
     }
   }
+
+  const runSearch = (event?: FormEvent) => {
+    event?.preventDefault()
+    if (debounceTimer.current !== null) window.clearTimeout(debounceTimer.current)
+    const q = input.trim()
+    if (q) void executeSearch(q)
+  }
+
+  useEffect(() => {
+    const q = input.trim()
+    if (!q) {
+      requestId.current += 1
+      setQuery(null)
+      setBatches([])
+      setActivePage(0)
+      setError(null)
+      setLoading(false)
+      return
+    }
+
+    requestId.current += 1
+    setLoading(true)
+    setError(null)
+    debounceTimer.current = window.setTimeout(() => {
+      void executeSearch(q, mode, sizeRef.current)
+    }, 2000)
+    return () => {
+      if (debounceTimer.current !== null) window.clearTimeout(debounceTimer.current)
+    }
+  }, [input, mode])
+
+  const activeResults = batches.find((batch) => batch.page === activePage)
+  const visibleItems = activeResults?.keyword ?? []
+  const visibleSemantic = activeResults?.semantic ?? []
+  const currentCount = visibleItems.length + visibleSemantic.length
+  const totalPages = activeResults?.totalExact
+    ? Math.max(1, Math.ceil(activeResults.total / size))
+    : null
+  const lastKnownPage = Math.max(activePage + (activeResults?.hasMore ? 1 : 0), ...batches.map((batch) => batch.page))
+
+  const goToPage = (page: number) => {
+    if (page < 0 || (totalPages !== null && page >= totalPages) || loading || !query) return
+    const cached = batches.find((batch) => batch.page === page)
+    if (cached) {
+      setActivePage(page)
+      window.scrollTo({ top: 0, behavior: "smooth" })
+      return
+    }
+    if (activeResults?.hasMore || page < activePage) {
+      void executeSearch(query, mode, size, page * size)
+    }
+  }
+
+  const pageNumbers = totalPages !== null
+    ? numberedPages(totalPages, activePage)
+    : Array.from({ length: lastKnownPage + 1 }, (_, index) => index)
 
   const tokens = (query ?? "").split(/\s+/).filter((t) => t.length >= 2)
 
@@ -241,9 +413,24 @@ export default function Search() {
           aria-label="Result size"
           className="input sm:w-32"
           value={size}
-          onChange={(e) => setSize(Number(e.target.value))}
+          disabled={loading}
+          onChange={(e) => {
+            const nextSize = Number(e.target.value)
+            sizeRef.current = nextSize
+            setSize(nextSize)
+            setBatches([])
+            setActivePage(0)
+            if (query) {
+              void executeSearch(query, mode, nextSize, 0)
+            } else if (input.trim()) {
+              if (debounceTimer.current !== null) window.clearTimeout(debounceTimer.current)
+              debounceTimer.current = window.setTimeout(() => {
+                void executeSearch(input.trim(), mode, nextSize)
+              }, 2000)
+            }
+          }}
         >
-          {[10, 20, 50, 100].map((n) => (
+          {[50, 100, 250, 500].map((n) => (
             <option key={n} value={n}>
               {n} results
             </option>
@@ -267,8 +454,8 @@ export default function Search() {
             title="Start typing to search"
             hint={
               mode === "semantic"
-                ? "Queries are embedded and matched against stored article vectors - finds content by meaning, not exact words."
-                : "Queries run a multi-match against indexed URLs and extracted article text."
+                ? "Search by meaning."
+                : "Search indexed text."
             }
             icon={<FileSearch className="h-8 w-8" />}
           />
@@ -277,56 +464,112 @@ export default function Search() {
 
       {loading && query && <LoadingBlock label={`Searching for "${query}"...`} />}
 
-      {data && !loading && (
+      {mode === "keyword" && activeResults && !loading && (
         <>
           <p className={cn("mb-4 text-sm text-slate-400")}>
-            <span className="font-semibold text-slate-200">{formatNumber(data.total)}</span>{" "}
-            result{data.total === 1 ? "" : "s"} for{" "}
-            <span className="font-mono text-indigo-600">&ldquo;{data.query}&rdquo;</span>
-            {data.results.length < data.total &&
-              ` (showing ${data.results.length})`}
+            Showing <span className="font-semibold text-slate-200">{currentCount ? `${formatNumber(activeResults.offset + 1)}–${formatNumber(activeResults.offset + currentCount)}` : "0"}</span>{" "}
+            of {formatNumber(activeResults.total)} results for{" "}
+            <span className="font-mono text-indigo-600">&ldquo;{query}&rdquo;</span>
           </p>
-          {data.results.length === 0 ? (
+          {visibleItems.length === 0 ? (
             <div className="card">
               <EmptyState
                 title="No matches found"
-                hint="Try broader keywords - matches are looked up in URLs and extracted text."
+                hint="Try broader terms."
                 icon={<FileSearch className="h-8 w-8" />}
               />
             </div>
           ) : (
             <div className="space-y-4">
-              {data.results.map((doc, i) => (
-                <ResultCard key={i} doc={doc} tokens={tokens} />
+              {visibleItems.map((doc, i) => (
+                <ResultCard key={`${str(doc, "item_id") ?? "item"}-${activeResults.offset + i}`} doc={doc} tokens={tokens} />
               ))}
             </div>
           )}
         </>
       )}
 
-      {semantic && !loading && (
+      {mode === "semantic" && activeResults && !loading && (
         <>
-          <p className={cn("mb-4 text-sm text-slate-400")}>
-            <span className="font-semibold text-slate-200">{formatNumber(semantic.total)}</span>{" "}
-            semantic match{semantic.total === 1 ? "" : "es"} for{" "}
-            <span className="font-mono text-violet-400">&ldquo;{semantic.query}&rdquo;</span>
-          </p>
-          {semantic.results.length === 0 ? (
+          {visibleSemantic.length === 0 ? (
+            /* A nonsense or unmatchable query gets an honest "didn't get
+               that" — never a list of unrelated articles dressed up as
+               matches. */
             <div className="card">
               <EmptyState
-                title="No semantic matches"
-                hint="No stored articles are close enough in meaning - content may not be analyzed yet."
+                title="No close match"
+                hint="Try another topic."
                 icon={<Sparkles className="h-8 w-8" />}
               />
             </div>
           ) : (
-            <div className="space-y-4">
-              {semantic.results.map((result, i) => (
-                <SemanticResultCard key={`${result.item_id}-${i}`} result={result} />
-              ))}
-            </div>
+            <>
+              <p className={cn("mb-4 text-sm text-slate-400")}>
+                Showing <span className="font-semibold text-slate-200">{currentCount ? `${formatNumber(activeResults.offset + 1)}–${formatNumber(activeResults.offset + currentCount)}` : "0"}</span>{" "}
+                semantic results{activeResults.hasMore ? " · more available" : ""} for{" "}
+                <span className="font-mono text-violet-400">&ldquo;{query}&rdquo;</span>
+              </p>
+              <div className="space-y-4">
+                {visibleSemantic.map((result, i) => (
+                  <SemanticResultCard key={`${result.item_id}-${activeResults.offset + i}`} result={result} />
+                ))}
+              </div>
+            </>
           )}
         </>
+      )}
+
+      {activeResults && !loading && (
+        <nav aria-label="Search result pages" className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 py-4">
+          <button
+            type="button"
+            disabled={activePage === 0}
+            onClick={() => goToPage(activePage - 1)}
+            className="btn-secondary disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Previous
+          </button>
+          <div className="flex flex-wrap items-center justify-center gap-1">
+            {pageNumbers.map((page) => {
+              if (typeof page !== "number") {
+                return <span key={page} className="px-1 text-xs text-slate-500" aria-hidden>…</span>
+              }
+              const isCurrent = page === activePage
+              const hasPage = batches.some((batch) => batch.page === page)
+              const isAvailable = totalPages !== null || hasPage || page <= activePage + (activeResults.hasMore ? 1 : 0)
+              return (
+                <button
+                  key={page}
+                  type="button"
+                  disabled={!isAvailable || loading}
+                  aria-current={isCurrent ? "page" : undefined}
+                  aria-label={`Page ${page + 1}`}
+                  onClick={() => goToPage(page)}
+                  className={cn(
+                    "h-8 min-w-8 rounded px-2 text-xs tabular-nums transition disabled:cursor-not-allowed disabled:opacity-30",
+                    isCurrent
+                      ? "bg-sky-500/20 font-semibold text-sky-300 ring-1 ring-sky-500/50"
+                      : "text-slate-400 hover:bg-slate-800 hover:text-slate-100",
+                  )}
+                >
+                  {page + 1}
+                </button>
+              )
+            })}
+            {totalPages === null && activeResults.hasMore && (
+              <span className="px-1 text-xs text-slate-500" aria-hidden>…</span>
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={loading || (totalPages !== null ? activePage + 1 >= totalPages : !activeResults.hasMore)}
+            onClick={() => goToPage(activePage + 1)}
+            className="btn-secondary disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+            Next
+          </button>
+        </nav>
       )}
     </div>
   )

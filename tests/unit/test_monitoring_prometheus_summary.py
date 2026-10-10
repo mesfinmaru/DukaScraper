@@ -14,6 +14,7 @@ import math
 import pytest
 
 from app.api.routes.monitoring import _histogram_percentiles
+from app.api.routes import monitoring as monitoring_routes
 
 #: Cumulative counts as Prometheus reports them: the app's own bucket bounds
 #: followed by the +Inf catch-all, all counts still zero.
@@ -93,3 +94,84 @@ class TestPercentilePercentages:
     def test_all_percentiles_reported(self, pct):
         buckets = _buckets({0.1: 10, 1.0: 20})
         assert pct in _histogram_percentiles(buckets, 20)
+
+
+@pytest.mark.asyncio
+async def test_monitoring_health_returns_all_worker_services(monkeypatch):
+    async def tcp_ok(*_args, **_kwargs):
+        return True
+
+    async def worker_ready(_client, name):
+        return {"name": name, "status": "healthy", "url": f"http://{name}:8080/ready"}
+
+    monkeypatch.setattr(monitoring_routes, "_tcp_ok", tcp_ok)
+    monkeypatch.setattr(monitoring_routes, "_worker_readiness", worker_ready)
+
+    response = await monitoring_routes.monitoring_health({})
+
+    assert {worker["name"] for worker in response["workers"]} == set(
+        monitoring_routes.WORKER_SERVICES
+    )
+    assert len(response["workers"]) == 8
+
+
+@pytest.mark.asyncio
+async def test_prometheus_alerts_uses_configured_route_prefix(monkeypatch):
+    requested_urls = []
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": {"alerts": []}}
+
+    class FakeClient:
+        def __init__(self, timeout):
+            assert timeout == 10
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def get(self, url):
+            requested_urls.append(url)
+            return FakeResponse()
+
+    monkeypatch.setattr(
+        monitoring_routes,
+        "PROMETHEUS_API_URL",
+        "http://prometheus:9090/prometheus",
+    )
+    monkeypatch.setattr(monitoring_routes.httpx, "AsyncClient", FakeClient)
+
+    result = await monitoring_routes.prometheus_alerts({})
+
+    assert requested_urls == [
+        "http://prometheus:9090/prometheus/api/v1/alerts"
+    ]
+    assert result["available"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("active_tasks", "expected_status"),
+    [(0, "healthy"), (2, "working")],
+)
+async def test_worker_status_reflects_live_activity(active_tasks, expected_status):
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"status": "ready", "active_tasks": active_tasks}
+
+    class FakeClient:
+        async def get(self, _url):
+            return FakeResponse()
+
+    worker = await monitoring_routes._worker_readiness(FakeClient(), "surface-worker")
+
+    assert worker["status"] == expected_status
+    assert worker["active_tasks"] == active_tasks

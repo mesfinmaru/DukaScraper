@@ -193,7 +193,7 @@ def _dt(value) -> str | None:
 
 @router.get("/threats")
 async def threat_analytics(
-    limit: int = 50,
+    limit: int = 100,
     offset: int = 0,
     category: str = "",
     severity: int | None = None,
@@ -257,7 +257,7 @@ async def threat_analytics(
     by_category_list = [{"category": cat, "count": int(cnt)} for cat, cnt in by_category_rows]
 
     recent_rows = ch_client.client.query(
-        "SELECT item_id, job_id, url, source_type, category, threat_severity, summary, created_at "
+        "SELECT item_id, job_id, url, source_type, category, topic, threat_severity, summary, created_at "
         f"FROM intelligence_analytics WHERE {_FLAGGED_FILTER}{clause} "
         "ORDER BY created_at DESC LIMIT {limit:UInt32} OFFSET {offset:UInt32}",
         parameters={**params, "limit": limit, "offset": offset},
@@ -269,9 +269,10 @@ async def threat_analytics(
             "url": row[2],
             "source_type": row[3],
             "category": row[4],
-            "severity": int(row[5]),
-            "summary": row[6],
-            "created_at": _dt(row[7]),
+            "topic": row[5] or "",
+            "severity": int(row[6]),
+            "summary": row[7],
+            "created_at": _dt(row[8]),
         }
         for row in recent_rows
     ]
@@ -369,7 +370,7 @@ async def intelligence_entities(
 @router.get("/intelligence/entities/search")
 async def search_entity_mentions(
     entity: str = Query(..., min_length=2, description="Entity value to look up, e.g. '1.2.3.4' or 'example.com'"),
-    limit: int = 50,
+    limit: int = 100,
     user: dict = Depends(get_current_user),
 ):
     """Find every analyzed page mentioning a given entity (OSINT pivot).
@@ -422,7 +423,7 @@ async def search_entity_mentions(
 
 @router.get("/performance")
 async def crawler_performance(
-    limit: int = 25,
+    limit: int = 100,
     user: dict = Depends(get_current_user),
 ):
     """Worker latency/reliability aggregates + recent attempts from ClickHouse."""

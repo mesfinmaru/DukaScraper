@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import type { ReactNode } from "react"
+import { createPortal } from "react-dom"
 import { AlertTriangle, Check, Copy, Inbox, Loader2, X } from "lucide-react"
+import { useConnectivityStatus } from "../connectivity"
 import type { JobStatus } from "../types"
 import { cn, copyText } from "../utils"
 
@@ -18,6 +20,10 @@ export function LoadingBlock({ label = "Loading..." }: { label?: string }) {
 }
 
 export function ErrorBanner({ message, onRetry }: { message: string; onRetry?: () => void }) {
+  const connectivity = useConnectivityStatus()
+  const isConnectionFailure = /Cannot reach the API|No internet connection|API unreachable|backend is temporarily unavailable/i.test(message)
+  if (connectivity?.state === "offline" && isConnectionFailure) return null
+
   return (
     <div className="msg msg-error items-center px-4 py-3 text-sm sm:justify-between">
       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
@@ -149,27 +155,53 @@ export function WorkerBadge({ worker }: { worker: string }) {
   )
 }
 
+/**
+ * Copies `value` and confirms it with a toast that clears itself after 2s.
+ *
+ * The confirmation is a toast rather than an inline label swap so the button
+ * never resizes under the pointer, and it portals to <body> because callers
+ * render this inside `.card`, whose backdrop-filter would otherwise become the
+ * containing block for a `fixed` element and clip the toast to the card.
+ */
 export function CopyButton({ value, label }: { value: string; label?: string }) {
-  const [copied, setCopied] = useState(false)
+  // Timestamp of the last successful copy; 0 means nothing to show. Keeping the
+  // time (rather than a boolean) means a second click restarts the 2s window
+  // instead of inheriting the first click's deadline.
+  const [copiedAt, setCopiedAt] = useState(0)
 
   useEffect(() => {
-    if (!copied) return
-    const t = setTimeout(() => setCopied(false), 1500)
+    if (!copiedAt) return
+    const t = setTimeout(() => setCopiedAt(0), 2000)
     return () => clearTimeout(t)
-  }, [copied])
+  }, [copiedAt])
 
   return (
-    <button
-      type="button"
-      onClick={() => {
-        void copyText(value).then((ok) => ok && setCopied(true))
-      }}
-      title={`Copy ${label ?? "value"}`}
-      className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-black px-2 py-1 text-[11px] font-medium text-slate-400 transition hover:border-slate-500 hover:text-slate-200"
-    >
-      {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-      {copied ? "Copied" : (label ?? "Copy")}
-    </button>
+    <>
+      <button
+        type="button"
+        onClick={() => {
+          void copyText(value).then((ok) => ok && setCopiedAt(Date.now()))
+        }}
+        title={label || "Copy value"}
+        className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-black px-2 py-1 text-[11px] font-medium text-slate-400 transition hover:border-slate-500 hover:text-slate-200"
+      >
+        <Copy className="h-3 w-3" />
+        {label ?? "Copy"}
+      </button>
+      {copiedAt !== 0 &&
+        createPortal(
+          <div className="pointer-events-none fixed inset-x-0 bottom-6 z-[100] flex justify-center px-4">
+            <Msg tone="success" className="max-w-full items-center shadow-xl">
+              <Check className="h-3.5 w-3.5 shrink-0" aria-hidden />
+              <span className="shrink-0 font-semibold">Copied</span>
+              <span className="min-w-0 truncate font-mono opacity-80" title={value}>
+                {value}
+              </span>
+            </Msg>
+          </div>,
+          document.body,
+        )}
+    </>
   )
 }
 
@@ -377,12 +409,14 @@ export function PageHeader({
   actions?: ReactNode
 }) {
   return (
-    <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight text-slate-100">{title}</h1>
-        {description && <p className="mt-1 max-w-2xl text-sm text-slate-400">{description}</p>}
+    <div className="page-header sticky top-14 z-20 mb-4 border-b border-slate-800/70 bg-[#050b08]/85 px-1 py-2 backdrop-blur-md sm:px-0 sm:py-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div className="min-w-0">
+          <h1 className="text-xl font-bold tracking-tight text-slate-100 sm:text-2xl">{title}</h1>
+          {description && <p className="mt-1 max-w-2xl text-sm text-slate-400">{description}</p>}
+        </div>
+        {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
       </div>
-      {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
     </div>
   )
 }

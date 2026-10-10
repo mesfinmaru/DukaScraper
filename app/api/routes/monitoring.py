@@ -14,16 +14,30 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+import os
 from collections import defaultdict
 
+import httpx
 from fastapi import APIRouter, Depends
 from prometheus_client import REGISTRY
 from prometheus_client.samples import Sample
 
 from app.common.config.settings import settings
+from app.common.logger.logger import logger
 from app.security.auth import require_admin
 
 router = APIRouter()
+
+WORKER_SERVICES = (
+    "surface-worker",
+    "parser-worker",
+    "deep-worker",
+    "dark-worker",
+    "discovery-worker",
+    "transcribe-worker",
+    "llm-worker",
+    "exporter-worker",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +80,29 @@ async def _tcp_ok(host: str, port: int, timeout: float = 2.0) -> bool:
     return True
 
 
+async def _worker_readiness(client: httpx.AsyncClient, name: str) -> dict[str, str | int]:
+    """Check a worker's readiness endpoint over the internal Compose network."""
+    url = f"http://{name}:8080/ready"
+    try:
+        response = await client.get(url)
+    except httpx.RequestError:
+        return {"name": name, "status": "disconnected", "url": url}
+
+    try:
+        payload = response.json()
+        ready = response.status_code == 200 and payload.get("status") == "ready"
+        active_tasks = max(0, int(payload.get("active_tasks", 0)))
+    except (ValueError, TypeError, AttributeError):
+        ready = False
+        active_tasks = 0
+    return {
+        "name": name,
+        "status": "working" if ready and active_tasks else "healthy" if ready else "unhealthy",
+        "url": url,
+        "active_tasks": active_tasks,
+    }
+
+
 def _host_port(url: str, default_port: int = 80) -> tuple[str, int]:
     """Best-effort (host, port) extraction from an http(s):// or host:port string."""
     host = url.strip()
@@ -99,6 +136,11 @@ async def monitoring_health(_: object = Depends(require_admin)):
         *(_tcp_ok(host, port) for _, host, port in checks)
     )
 
+    async with httpx.AsyncClient(timeout=2.0) as client:
+        workers = await asyncio.gather(
+            *(_worker_readiness(client, name) for name in WORKER_SERVICES)
+        )
+
     services = []
     healthy = 0
     for (name, _, _), ok in zip(checks, results):
@@ -111,6 +153,7 @@ async def monitoring_health(_: object = Depends(require_admin)):
         "healthy": healthy,
         "unhealthy": len(services) - healthy,
         "services": services,
+        "workers": workers,
         "checked_at": int(time.time() * 1000),
     }
 
@@ -212,4 +255,67 @@ async def prometheus_summary(_: object = Depends(require_admin)):
         "http_requests_total": requests_total,
         "http_request_duration_seconds": durations,
         "http_requests_in_progress": in_progress,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Prometheus alert feed (for the admin Alerts page)
+# ---------------------------------------------------------------------------
+
+#: In-network Prometheus API root. Prometheus is served under ``/prometheus``
+#: to match its configured external URL; containers reach it by service name.
+PROMETHEUS_API_URL = os.getenv("PROMETHEUS_API_URL", "http://prometheus:9090/prometheus")
+
+
+@router.get("/prometheus-alerts")
+async def prometheus_alerts(_: object = Depends(require_admin)):
+    """Detailed view of Prometheus' own alert pipeline.
+
+    Returns every alert known to the Prometheus server — firing AND pending —
+    with the full professional detail an operator triages from: alert name,
+    state, expression labels (severity, instance, job), annotations (summary,
+    description, runbook), when it became active and the current metric value.
+    This is the source the Grafana/Prometheus UIs render; surfacing it here
+    means system incidents are described by the monitoring rules that caught
+    them rather than by an arbitrary n/5 rank.
+    """
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(f"{PROMETHEUS_API_URL}/api/v1/alerts")
+            resp.raise_for_status()
+            body = resp.json()
+    except Exception as exc:
+        logger.warning("Prometheus alerts fetch failed: %s", exc)
+        return {
+            "available": False,
+            "alerts": [],
+            "error": "Prometheus is unreachable — its alerts cannot be shown right now.",
+        }
+
+    raw = body.get("data", {}).get("alerts", []) if isinstance(body, dict) else []
+    alerts = []
+    for a in raw:
+        labels = a.get("labels", {}) or {}
+        annotations = a.get("annotations", {}) or {}
+        alerts.append({
+            "name": labels.get("alertname", "(unnamed)"),
+            "state": a.get("state", ""),
+            "severity": labels.get("severity", ""),
+            "summary": annotations.get("summary", ""),
+            "description": annotations.get("description", ""),
+            "labels": labels,
+            "annotations": annotations,
+            "active_at": a.get("activeAt"),
+            "value": a.get("value"),
+        })
+    # Firing first, then pending; most recently activated first within a group.
+    alerts.sort(key=lambda a: (a["state"] != "firing", a["active_at"] or ""), reverse=False)
+
+    return {
+        "available": True,
+        "total": len(alerts),
+        "firing": sum(1 for a in alerts if a["state"] == "firing"),
+        "alerts": alerts,
     }

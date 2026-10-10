@@ -1,0 +1,21 @@
+
+=================================== ERRORS ====================================
+___________ ERROR collecting tests/system/test_capability_matrix.py ___________
+ImportError while importing test module 'C:\Users\mesfi\Projects\Duka_Scraper\tests\system\test_capability_matrix.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+tests\system\test_capability_matrix.py:62: in <module>
+    DEEP = _load_worker("workers/deep-worker/main.py", "cap_deep")
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests\system\test_capability_matrix.py:56: in _load_worker
+    spec.loader.exec_module(module)
+workers\deep-worker\main.py:44: in <module>
+    from browserforge.fingerprints import Screen
+E   ModuleNotFoundError: No module named 'browserforge'
+------------------------------- Captured stderr -------------------------------
+2026-10-04 23:43:34 | INFO     | DukaScraper                    | ClickHouse client initialized successfully.
+2026-10-04 23:43:34 | INFO     | DukaScraper.ProxyManager       | ProxyManager initialized with 0 proxies.
+=========================== short test summary info ===========================
+ERROR tests/system/test_capability_matrix.py
+!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error in 3.56s

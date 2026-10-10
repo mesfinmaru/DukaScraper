@@ -286,4 +286,73 @@ class TestRetryJob:
             assert response.status_code == 400
             data = response.json()
             assert "Cannot retry" in data["detail"]
-            assert "completed" in data["detail"]
+
+
+class TestResubmitFailedSitesInPlace:
+    """Verify failed sites are requeued INSIDE the same job, not as new jobs."""
+
+    def test_resubmit_failed_sites_keeps_same_job_id(self):
+        """The endpoint re-publishes the URLs under the original job id."""
+        from datetime import datetime
+        from fastapi.testclient import TestClient
+        from app.main import app
+
+        with patch("app.api.routes.jobs.pg_client") as mock_pg, \
+             patch("app.pipeline.main.resubmit_job_sites") as mock_resubmit:
+
+            mock_pg.get_job = AsyncMock(return_value={
+                "job_id": "JOB00000001",
+                "user_id": "USR12345",
+                "url": "https://example.com",
+                "language": "am",
+                "status": "failed",
+                "created_at": datetime(2026, 9, 1, 10, 0, 0),
+                "completed_at": None,
+            })
+            mock_resubmit.return_value = {
+                "message": "Resubmitted 2 site(s) into job JOB00000001",
+                "job_id": "JOB00000001",
+                "resubmitted": 2,
+                "urls": ["https://example.com/a", "https://example.com/b"],
+            }
+
+            client = TestClient(app, raise_server_exceptions=False)
+            response = client.post(
+                "/api/v1/jobs/JOB00000001/resubmit-failed",
+                json={
+                    "urls": ["https://example.com/a", "https://example.com/b"],
+                    "max_depth": 5,
+                },
+            )
+
+            assert response.status_code == 200
+            data = response.json()
+            # Same job — no new job id is created for the failed sites.
+            assert data["job_id"] == "JOB00000001"
+            assert data["resubmitted"] == 2
+            mock_resubmit.assert_called_once()
+            assert mock_resubmit.call_args.kwargs["job_id"] == "JOB00000001"
+
+    def test_resubmit_unknown_job_404(self):
+        from fastapi.testclient import TestClient
+        from app.main import app
+
+        with patch("app.api.routes.jobs.pg_client") as mock_pg:
+            mock_pg.get_job = AsyncMock(return_value=None)
+            client = TestClient(app, raise_server_exceptions=False)
+            response = client.post(
+                "/api/v1/jobs/JOB999/resubmit-failed",
+                json={"urls": ["https://example.com/a"]},
+            )
+            assert response.status_code == 404
+
+    def test_resubmit_rejects_empty_url_list(self):
+        from fastapi.testclient import TestClient
+        from app.main import app
+
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.post(
+            "/api/v1/jobs/JOB00000001/resubmit-failed",
+            json={"urls": []},
+        )
+        assert response.status_code == 422

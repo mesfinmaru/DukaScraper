@@ -4,6 +4,8 @@ Verifies that all API routes, middleware, and schemas are correctly
 configured without requiring a running server.
 """
 
+from datetime import datetime, timezone
+
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -94,6 +96,32 @@ class TestDiscoveryEndpoint:
 
         with pytest.raises(ValidationError):
             DiscoverRequest(query="", network="surface")
+
+    def test_job_site_label_uses_discovery_topic(self):
+        from app.api.routes.jobs import _job_summary
+
+        row = {
+            "job_id": "JOB00000001",
+            "url": "search://all/DBU%20Computing%20College",
+            "status": "completed",
+            "user_id": "USR00000001",
+            "created_at": datetime(2026, 10, 7, tzinfo=timezone.utc),
+        }
+
+        assert _job_summary(row)["site_name"] == "DBU Computing College"
+
+    def test_job_site_label_keeps_regular_domain(self):
+        from app.api.routes.jobs import _job_summary
+
+        row = {
+            "job_id": "JOB00000002",
+            "url": "https://www.dbu.edu.et/campus",
+            "status": "failed",
+            "user_id": "USR00000001",
+            "created_at": datetime(2026, 10, 7, tzinfo=timezone.utc),
+        }
+
+        assert _job_summary(row)["site_name"] == "www.dbu.edu.et"
 
 
 class TestAPIRouterRegistration:

@@ -26,7 +26,6 @@ export default function PerformancePanel({ className }: { className?: string }) 
       } else {
         setPerfError(e instanceof Error ? e.message : "Could not load performance data.")
       }
-      setPerformance(null)
     } finally {
       setPerfLoading(false)
     }

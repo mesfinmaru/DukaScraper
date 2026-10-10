@@ -38,9 +38,11 @@ from app.common.constants.content_extensions import (
     HTML_EXTENSIONS,
     NON_CONTENT_EXTENSIONS,
     PDF_EXTENSIONS,
+    datatype_matches_url,
 )
 from app.common.logger.logger import logger
 from app.pipeline.schemas import AudioTranscriptionRequest
+from app.services.job_task_queue import enqueue_job_task
 from app.storage.postgres.client import pg_client
 
 
@@ -78,6 +80,15 @@ __all__ = [
     "PayloadTooLarge",
     "UnsupportedIngestion",
 ]
+
+#: Which payload kind each crawl datatype wants. Any value not listed (i.e.
+#: "all") accepts every kind, so the selector defaults to no restriction.
+DATATYPE_TO_KIND: dict[str, ContentKind] = {
+    "html": ContentKind.HTML,
+    "pdf": ContentKind.PDF,
+    "document": ContentKind.DOCX,
+    "audio": ContentKind.AUDIO,
+}
 
 CONTENT_TYPE_TO_KIND = {
     "application/pdf": ContentKind.PDF,
@@ -244,6 +255,45 @@ class ContentIngestionService:
     def needs_transcription(kind: ContentKind) -> bool:
         return kind is ContentKind.AUDIO
 
+    @staticmethod
+    def accepts_datatype(kind: ContentKind, datatype: str | None) -> bool:
+        """Whether a payload of *kind* is wanted by a crawl of *datatype*.
+
+        This is the enforcement half of the UI's Content-type selector: when a
+        user asks for audio only, an HTML page must not be captured as an
+        article (it may still be traversed for the audio links it exposes).
+        "all" accepts everything, preserving the historical behaviour.
+        """
+        dt = (datatype or "all").lower()
+        if dt == "all":
+            return True
+        wanted = DATATYPE_TO_KIND.get(dt)
+        if wanted is None:
+            return True
+        return kind is wanted
+
+    @classmethod
+    def should_skip_html_language_mismatch(
+        cls, language_matches: bool, datatype: str | None
+    ) -> bool:
+        """Reject mismatched HTML only when HTML is a requested result kind.
+
+        For audio/document-only crawls, HTML is a discovery page rather than
+        content to keep; its language should not prevent finding target links.
+        The target payload still passes its own language validation later.
+        """
+        return not language_matches and cls.accepts_datatype(ContentKind.HTML, datatype)
+
+    @staticmethod
+    def url_matches_datatype(url: str, datatype: str | None) -> bool:
+        """Whether *url* looks like the kind of content *datatype* asked for.
+
+        The link-following gate: a restricted crawl only queues child links
+        whose extension matches. Delegates to the dependency-free helper so
+        ``LinkExtractionService`` can share the exact same rule.
+        """
+        return datatype_matches_url(url, datatype)
+
     # ------------------------------------------------------------------
     # Conversion (the single implementation)
     # ------------------------------------------------------------------
@@ -369,13 +419,15 @@ class ContentIngestionService:
             content_type=content_type,
             payload_size_bytes=payload_size_bytes,
         )
-        await pg_client.register_job_tasks(job_id, 1)
         try:
-            await producer.send_and_wait(
-                topic, value=request.model_dump_json().encode("utf-8"), key=job_id.encode("utf-8")
+            await enqueue_job_task(
+                producer,
+                topic,
+                request,
+                worker_type="transcribe",
+                dedupe_key=f"audio:{item_id}",
             )
         except Exception as exc:
-            await pg_client.complete_job_task(job_id)
             logger.warning("[%s] Failed to hand off audio %s: %s", job_id, url, exc)
             return False
         logger.info("[%s] Handed off audio %s to %s", job_id, url, topic)

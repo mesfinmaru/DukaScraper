@@ -1,19 +1,15 @@
 import asyncio
-import csv
-import gzip
 import io
 import json
 import logging
 import os
 import signal
 import sys
-from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
 import clickhouse_connect
-import re
 from aiokafka import AIOKafkaConsumer
 from elasticsearch import AsyncElasticsearch
 from minio import Minio
@@ -29,7 +25,8 @@ if APP_ENV == "wsl":
 
 from app.common.config.settings import settings
 from app.common.logger.logger import setup_logging as _setup_worker_logging
-from app.common.utils.minio_naming import parsed_name, site_from_url
+from app.common.utils.export_format import serialize_export_item
+from app.common.utils.minio_naming import item_object_name, parsed_name, site_from_url
 from app.pipeline.schemas import ParsedItem
 from app.pipeline.topics import topics
 from app.storage.postgres.client import pg_client
@@ -183,6 +180,8 @@ def _normalize_item_data(parsed_item: ParsedItem) -> dict[str, Any]:
         "title": data.get("title"),
         "publish_date": data.get("publish_date"),
         "original_status_code": int(data.get("original_status_code", 0) or 0),
+        "portal_structured_data": data.get("portal_structured_data"),
+        "structured_tables": data.get("structured_tables") or [],
     }
 
 
@@ -269,39 +268,20 @@ async def store_single_item(parsed_item: ParsedItem) -> dict[str, Any]:
     return data
 
 
-def _single_item_to_csv_bytes(item: dict[str, Any]) -> bytes:
-    buffer = io.StringIO()
-    fieldnames = ["job_id", "item_id", "url", "worker", "language", "character_count", "status", "title", "publish_date", "extracted_text"]
-    writer = csv.DictWriter(buffer, fieldnames=fieldnames)
-    writer.writeheader()
-    writer.writerow({name: item.get(name) for name in fieldnames})
-    return buffer.getvalue().encode("utf-8")
+def _item_object_name(
+    site: str, job_id: str, item_id: str | int, extension: str
+) -> str:
+    """Object key for one exported item: ``<site>/<job_id>/<item_id>.<fmt>``.
 
-
-def _batch_to_csv_bytes(batch: Sequence[dict[str, Any]]) -> bytes:
-    buffer = io.StringIO()
-    fieldnames = ["job_id", "item_id", "url", "worker", "language", "character_count", "status", "title", "publish_date", "extracted_text"]
-    writer = csv.DictWriter(buffer, fieldnames=fieldnames)
-    writer.writeheader()
-    for item in batch:
-        writer.writerow({name: item.get(name) for name in fieldnames})
-    return buffer.getvalue().encode("utf-8")
-
-
-def _batch_to_json_bytes(batch: Sequence[dict[str, Any]]) -> bytes:
-    return json.dumps(list(batch), ensure_ascii=False, indent=2).encode("utf-8")
-
-
-def _item_object_name(site: str, item_id: str | int, extension: str = ".csv.gz") -> str:
-    """Object key for one exported row: ``<site>/<item_id>.csv.gz``.
-
-    Grouped by site, not by job id. A job id says nothing about the content
-    ("JOB1791014365721" tells you nothing; "bbc.com" does), and a single site is
-    usually covered by several jobs, so the site is the level people actually
-    browse, share, and download at.
+    Matches the raw and parsed buckets' site/job/item layout, so the Storage
+    page's export tree (site -> job -> item) lines up with how the other buckets
+    are arranged. The job level matters because a single site is typically
+    covered by several export jobs over time, and without it every run's rows
+    pile into one flat folder.
     """
-    label = re.sub(r"[^a-z0-9.\-]+", "-", str(site or "unknown").lower()).strip("-.") or "unknown"
-    return f"{label}/{str(item_id).strip()}{extension}"
+    return item_object_name(
+        "exporter", "export", job_id, str(item_id).strip(), extension, site or "unknown"
+    )
 
 
 class BatchExportManager:
@@ -341,7 +321,12 @@ class BatchExportManager:
             return
 
         batch_job_id = batch[0]["job_id"]
-        export_type = "csv"
+        serialized = [
+            (item, *serialize_export_item(item))
+            for item in batch
+        ]
+        formats = {format_name for _, format_name, _, _ in serialized}
+        export_type = next(iter(formats)) if len(formats) == 1 else "mixed"
         export_row = None
         export_id = None
         total_size_mb = 0.0
@@ -356,25 +341,24 @@ class BatchExportManager:
             )
             export_id = export_row["export_id"]
 
-            for item in batch:
+            for item, format_name, raw_bytes, content_type in serialized:
                 item_id = item.get("item_id")
                 if item_id is None:
                     continue
 
                 site = site_from_url(item.get("url", ""))
-                raw_bytes = _single_item_to_csv_bytes(item)
-                gzipped_bytes = gzip.compress(raw_bytes)
-                object_name = _item_object_name(site, item_id)
-                await upload_bytes_to_minio(EXPORTS_BUCKET, object_name, gzipped_bytes, "text/csv")
-                total_size_mb += len(gzipped_bytes) / (1024 * 1024)
-                folders.add(site)
+                extension = f".{format_name}"
+                object_name = _item_object_name(site, batch_job_id, item_id, extension)
+                await upload_bytes_to_minio(EXPORTS_BUCKET, object_name, raw_bytes, content_type)
+                total_size_mb += len(raw_bytes) / (1024 * 1024)
+                folders.add(object_name.rsplit("/", 1)[0])
                 logger.info(f"Exported item {item_id} for job {batch_job_id} to path '{object_name}'")
 
             folder_path = f"s3://{EXPORTS_BUCKET}/{sorted(folders)[0]}/"
             await pg_client.update_export_file_path(export_id, folder_path)
             await pg_client.update_export_status(export_id, "completed", round(total_size_mb, 2))
             logger.info(
-                "Exported batch %s (%s) with %d items under site folder(s) %s",
+                "Exported batch %s (%s) with %d items under folder(s) %s",
                 export_id, export_type, len(batch), sorted(folders),
             )
         except Exception as e:
@@ -432,6 +416,7 @@ async def consume_and_export():
     try:
         async for message in consumer:
             metrics.record_consumed()
+            health.task_started()
             try:
                 parsed_item = ParsedItem(**json.loads(message.value.decode("utf-8")))
                 normalized = await store_single_item(parsed_item)
@@ -442,6 +427,8 @@ async def consume_and_export():
                 logger.warning(f"Skipping invalid parsed item payload: {e}")
             except Exception as item_err:
                 logger.error(f"Error handling individual export record: {item_err}", exc_info=True)
+            finally:
+                health.task_finished()
     except asyncio.CancelledError:
         logger.info("Exporter worker cancellation requested.")
     except Exception as e:

@@ -35,6 +35,7 @@ USERNAME_PATTERN = r"^[a-z0-9][a-z0-9_.\-]{2,31}$"
 SIGNUP_CODE_EXPIRE_MINUTES = 10
 SIGNUP_CONFIRM_EXPIRE_MINUTES = 30
 LOGIN_OTP_EXPIRE_MINUTES = 10
+RESET_CODE_RESEND_COOLDOWN_SECONDS = 60
 
 
 def _mask_email(email: str) -> str:
@@ -411,6 +412,11 @@ class SendResetCodeRequest(BaseModel):
     email: EmailStr
 
 
+class VerifyResetCodeRequest(BaseModel):
+    email: EmailStr
+    code: str = Field(pattern=r"^\d{6}$")
+
+
 class ResetPasswordWithCodeRequest(BaseModel):
     email: EmailStr
     code: str = Field(pattern=r"^\d{6}$")
@@ -564,13 +570,24 @@ async def complete_user_creation(
 @router.post("/forgot-password", status_code=202)
 async def forgot_password(request: SendResetCodeRequest, http_request: Request):
     """Email a 6-digit reset code to the account address (if one exists)."""
+    identifier = str(request.email).strip().lower()
+    await enforce_rate_limit(
+        http_request,
+        scope="forgot-password-resend",
+        limit=1,
+        window_seconds=RESET_CODE_RESEND_COOLDOWN_SECONDS,
+        identity=identifier,
+        identity_only=True,
+        detail="Please wait 1 minute before requesting another reset code.",
+    )
     await enforce_rate_limit(
         http_request,
         scope="forgot-password",
         limit=settings.RESET_RATE_LIMIT_PER_HOUR,
         window_seconds=3600,
+        identity=identifier,
+        identity_only=True,
     )
-    identifier = str(request.email).strip().lower()
     user = await pg_client.get_user_by_email(identifier)
     if not user:
         user = await pg_client.get_user_by_username(identifier)
@@ -585,7 +602,44 @@ async def forgot_password(request: SendResetCodeRequest, http_request: Request):
             await send_security_code_email(user["email"], code, purpose="password_reset")
         except Exception:
             raise HTTPException(status_code=503, detail="Password reset email is temporarily unavailable")
-    return {"message": "If this email belongs to an active account, a reset code was sent."}
+    return {
+        "message": "If this email belongs to an active account, a reset code was sent.",
+        "expires_in_seconds": settings.PASSWORD_RESET_EXPIRE_MINUTES * 60,
+        "resend_after_seconds": RESET_CODE_RESEND_COOLDOWN_SECONDS,
+    }
+
+
+@router.post("/verify-reset-code")
+async def verify_password_reset_code(
+    request: VerifyResetCodeRequest,
+    http_request: Request,
+):
+    """Verify a reset code before allowing the user to choose a new password."""
+    email = str(request.email).strip().lower()
+    await enforce_rate_limit(
+        http_request,
+        scope="password-reset-code-verify",
+        limit=10,
+        window_seconds=600,
+        identity=email,
+        identity_only=True,
+    )
+    user = await pg_client.get_user_by_email(email)
+    valid = bool(
+        user
+        and user["is_active"]
+        and await pg_client.is_valid_verification_code(
+            user["user_id"],
+            "password_reset",
+            sha256(request.code.encode()).hexdigest(),
+        )
+    )
+    if not valid:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid code entered. Check it and try again, or request a new code if it has expired.",
+        )
+    return {"message": "Reset code verified"}
 
 
 @router.post("/reset-password")
@@ -595,6 +649,7 @@ async def reset_password_with_code(request: ResetPasswordWithCodeRequest):
     email_from_token = await pg_client.consume_password_reset_token(
         sha256(request.code.encode()).hexdigest(),
         hash_password(request.new_password),
+        expected_email=email,
     )
     if not email_from_token or email_from_token != email:
         raise HTTPException(status_code=400, detail="Reset code is invalid, expired, or already used")
@@ -609,7 +664,7 @@ async def reset_password_with_code(request: ResetPasswordWithCodeRequest):
 async def change_own_password(request: ChangePasswordRequest, user=Depends(get_current_user)):
     """Change the current user's password and clear any force-reset flag."""
     if not verify_password(request.current_password, user["password_hash"]):
-        raise HTTPException(status_code=401, detail="Current password is incorrect")
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
     await pg_client.update_user_credentials(
         user["user_id"],
         password_hash=hash_password(request.new_password),

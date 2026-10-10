@@ -29,12 +29,29 @@ _POISONED_APP_MODULES = (
     "app.services.link_extraction_service",
     "app.services.content_ingestion_service",
     "app.common.utils.minio_naming",
+    # Worker-loading tests shadow app.pipeline.schemas with a MagicMock before
+    # importing the deep worker. Anything imported during that window binds a
+    # mock CrawlRequest and keeps it after sys.modules is restored - including
+    # these modules, whose `CrawlRequest` attribute is the tell-tale mock.
+    "app.pipeline.schemas",
+    "app.pipeline.main",
+    "app.services.recursive_crawl_service",
+    "app.services.discovery_service",
 )
+
+
+def _looks_poisoned(module: object) -> bool:
+    """True when a module carries a mock-typed schema bound at import time."""
+    if module is None or type(module).__name__ == "MagicMock":
+        return True
+    crawl_request = getattr(module, "CrawlRequest", None)
+    if crawl_request is not None and type(crawl_request).__name__ == "MagicMock":
+        return True
+    return False
 
 
 def pytest_collection_finish(session):
     """Drop None/stub entries for app modules before any test imports them."""
     for name in _POISONED_APP_MODULES:
-        cached = sys.modules.get(name)
-        if cached is None or type(cached).__name__ == "MagicMock":
+        if _looks_poisoned(sys.modules.get(name)):
             sys.modules.pop(name, None)

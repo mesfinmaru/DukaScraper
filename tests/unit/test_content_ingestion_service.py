@@ -249,10 +249,14 @@ class TestAudioHandOff:
     async def test_publishes_and_registers_a_task(self, monkeypatch):
         from app.storage.postgres.client import pg_client
 
-        register = AsyncMockRecord()
-        complete = AsyncMockRecord()
-        monkeypatch.setattr(pg_client, "register_job_tasks", register)
-        monkeypatch.setattr(pg_client, "complete_job_task", complete)
+        persisted = []
+
+        async def persist_task(**kwargs):
+            persisted.append(kwargs)
+            return kwargs["task_id"], True
+
+        monkeypatch.setattr(pg_client, "create_durable_job_task", persist_task)
+        monkeypatch.setattr(pg_client, "mark_durable_job_task_dispatched", AsyncMockRecord())
 
         producer = _FakeProducer()
         ok = await ContentIngestionService.hand_off_audio(
@@ -266,8 +270,9 @@ class TestAudioHandOff:
             topic="audio.requests",
         )
         assert ok is True
-        assert register.calls == [("JOB1", 1)]
-        assert complete.calls == []
+        assert len(persisted) == 1
+        assert persisted[0]["job_id"] == "JOB1"
+        assert persisted[0]["topic"] == "audio.requests"
         topic, value, key = producer.sent[0]
         assert topic == "audio.requests"
         assert key == b"JOB1"
@@ -275,13 +280,16 @@ class TestAudioHandOff:
         assert parsed.item_id == "ITEM1"
         assert parsed.worker_type == "surface"
 
-    async def test_publish_failure_settles_the_task(self, monkeypatch):
+    async def test_publish_failure_keeps_the_durable_task_for_retry(self, monkeypatch):
         from app.storage.postgres.client import pg_client
 
-        register = AsyncMockRecord()
-        complete = AsyncMockRecord()
-        monkeypatch.setattr(pg_client, "register_job_tasks", register)
-        monkeypatch.setattr(pg_client, "complete_job_task", complete)
+        persisted = []
+
+        async def persist_task(**kwargs):
+            persisted.append(kwargs)
+            return kwargs["task_id"], True
+
+        monkeypatch.setattr(pg_client, "create_durable_job_task", persist_task)
 
         class _BoomProducer:
             async def send_and_wait(self, *a, **k):
@@ -296,8 +304,9 @@ class TestAudioHandOff:
             worker_type="dark",
             network="dark",
         )
-        assert ok is False
-        assert complete.calls == [("JOB1",)]
+        assert ok is True
+        assert len(persisted) == 1
+        assert persisted[0]["dedupe_key"] == "audio:ITEM1"
 
 
 class AsyncMockRecord:

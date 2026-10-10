@@ -19,6 +19,12 @@
 | `MINIO_ACCESS_KEY` | `minioadmin` | Worker settings | MinIO access key |
 | `MINIO_SECRET_KEY` | `minioadmin` | Worker settings | MinIO secret key |
 | `MINIO_SECURE` | `False` | Workers/API | Whether to use HTTPS for MinIO |
+| `PAGE_INTERACTION_ENABLED` | `True` | All crawl workers | Frames, tables, pagination, AJAX settling, search forms |
+| `PAGE_INTERACTION_MAX_PAGES` | `3` | All crawl workers | Extra listing pages one page may contribute |
+| `PAGE_INTERACTION_MAX_FRAMES` | `25` | Deep worker | Frames harvested per page (nested included) |
+| `PAGE_INTERACTION_SETTLE_MS` | `6000` | Deep worker | Longest a single AJAX settle may take |
+| `HTTP_FRAME_MAX_FETCHES` | `5` | Surface/dark workers | Frames fetched per page (each is a real request) |
+| `HTTP_FRAME_MAX_DEPTH` | `2` | Surface/dark workers | Frame nesting depth fetched over plain HTTP |
 | `HOSTED_LLM_URL` | `https://api.groq.com/openai/v1/chat/completions` | LLM worker | Hosted provider endpoint for intelligence analysis |
 | `HOSTED_LLM_API_KEY` | empty | LLM worker | API key for hosted model provider; never commit to repo |
 | `HOSTED_LLM_MODEL` | `openai/gpt-oss-120b` | LLM worker | Hosted model to invoke |
@@ -34,3 +40,7 @@
 | `CLICKHOUSE_USER` | `default` | Settings | ClickHouse user |
 | `CLICKHOUSE_PASSWORD` | empty | Settings | ClickHouse password |
 | `CLICKHOUSE_DB` | `duka_scraper` | Settings | ClickHouse database |
+| `CONNECTIVITY_CHECK_ENABLED` | `True` | API | Refuse a crawl when the host has no outbound internet (set `False` to skip) |
+| `CONNECTIVITY_PROBE_TARGETS` | `["1.1.1.1:443","8.8.8.8:443","9.9.9.9:443"]` | API | TCP targets probed to decide "online"; all must fail to report offline |
+| `CONNECTIVITY_PROBE_TIMEOUT_SECONDS` | `3.0` | API | Per-target TCP connect timeout |
+| `CONNECTIVITY_CACHE_TTL_SECONDS` | `15.0` | API | How long a probe result is reused before probing again |

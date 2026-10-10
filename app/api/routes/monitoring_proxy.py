@@ -46,7 +46,7 @@ import time
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 
 from app.common.config.settings import settings
@@ -67,8 +67,12 @@ TOOLS = {
 EMBED_TOKEN_TTL_SECONDS = 900
 
 #: Upstream timeout. Grafana's first dashboard load compiles and fetches a lot;
-#: the default 5s would abort it and leave a blank frame.
+#: the default 5s would abort it and leave a blank frame. Applies to connect,
+#: write and pool; reads are deliberately unbounded (see ``_stream_upstream``).
 UPSTREAM_TIMEOUT_SECONDS = 30.0
+
+#: Content types relayed chunk-by-chunk instead of being read whole.
+_STREAMING_CONTENT_TYPES = ("text/event-stream",)
 
 #: Cookie carrying the embed token to the mounted tool apps.
 EMBED_COOKIE_NAME = "duka_embed"
@@ -176,6 +180,53 @@ async def get_embed_token(response: Response, user: dict = Depends(require_admin
 # ---------------------------------------------------------------------------
 
 
+def _rewrite_response_headers(
+    upstream: httpx.Response, tool: str, upstream_base: str, sub_path: str
+) -> dict[str, str]:
+    """Copy upstream headers onto the browser-facing response.
+
+    Hop-by-hop and framing headers are dropped; ``Location`` is rewritten so an
+    absolute redirect to the in-network hostname stays inside the proxy, and a
+    relative one is left alone.
+    """
+    out_headers: dict[str, str] = {}
+    for key, value in upstream.headers.multi_items():
+        lowered = key.lower()
+        if lowered in _HOP_BY_HOP or lowered in _STRIPPED_RESPONSE_HEADERS:
+            continue
+        # Content-Length is recomputed by Response below; a stale value from
+        # upstream would truncate or hang the browser.
+        if lowered == "content-length":
+            continue
+        if lowered == "location":
+            value = value.replace(f"{upstream_base}{sub_path}", f"/{tool}")
+            value = value.replace(upstream_base, f"/{tool}")
+        out_headers[key] = value
+    return out_headers
+
+
+async def _stream_upstream(
+    upstream: httpx.Response, client: httpx.AsyncClient
+):
+    """Relay an upstream stream, releasing both connections when it ends.
+
+    Used for server-sent events (Prometheus' live alert-notification feed).
+    Those responses never complete, so reading them whole would sit until the
+    upstream timeout and then answer 502 - which left the embedded Prometheus
+    page showing a permanent error badge while its charts loaded fine. Because
+    the relay can outlive the read deadline by design, ``read`` is set to None;
+    the ``finally`` still closes the upstream response and its client on
+    generator teardown (client disconnect included), so a dropped tab does not
+    leak the connection.
+    """
+    try:
+        async for chunk in upstream.aiter_raw():
+            yield chunk
+    finally:
+        await upstream.aclose()
+        await client.aclose()
+
+
 def build_proxy_router(tool: str) -> APIRouter:
     """Build the reverse proxy for one tool, to be mounted at ``/<tool>``."""
     upstream_base, sub_path = TOOLS[tool]
@@ -251,36 +302,45 @@ def build_proxy_router(tool: str) -> APIRouter:
 
         body = await request.body()
 
+        # The client is not a context manager: a streamed response outlives this
+        # request handler and is closed by _stream_upstream instead.
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(UPSTREAM_TIMEOUT_SECONDS, read=None),
+            follow_redirects=False,
+        )
         try:
-            async with httpx.AsyncClient(
-                timeout=UPSTREAM_TIMEOUT_SECONDS, follow_redirects=False
-            ) as client:
-                upstream = await client.request(
+            upstream = await client.send(
+                client.build_request(
                     request.method, url, headers=headers, content=body or None
-                )
+                ),
+                stream=True,
+            )
         except httpx.HTTPError as exc:
+            await client.aclose()
             logger.warning("Monitoring proxy failed for %s: %s", url, exc)
             raise HTTPException(status_code=502, detail=f"{tool} is unreachable") from exc
 
-        out_headers: dict[str, str] = {}
-        for key, value in upstream.headers.multi_items():
-            lowered = key.lower()
-            if lowered in _HOP_BY_HOP or lowered in _STRIPPED_RESPONSE_HEADERS:
-                continue
-            # Content-Length is recomputed by Response below; a stale value from
-            # upstream would truncate or hang the browser.
-            if lowered == "content-length":
-                continue
-            # Rewrite absolute redirects so the browser stays inside the proxy; a
-            # Location: http://grafana:3000/... is unreachable from a browser, and
-            # Grafana builds them from the in-network hostname.
-            if lowered == "location":
-                value = value.replace(f"{upstream_base}{sub_path}", f"/{tool}")
-                value = value.replace(upstream_base, f"/{tool}")
-            out_headers[key] = value
+        out_headers = _rewrite_response_headers(upstream, tool, upstream_base, sub_path)
+
+        # Event streams are handed through as they arrive. Everything else is
+        # still read whole: a Response with a known length is simpler downstream,
+        # and only the streaming case actually needs the stream.
+        content_type = upstream.headers.get("content-type", "").lower()
+        if any(kind in content_type for kind in _STREAMING_CONTENT_TYPES):
+            return StreamingResponse(
+                _stream_upstream(upstream, client),
+                status_code=upstream.status_code,
+                headers=out_headers,
+            )
+
+        try:
+            content = await upstream.aread()
+        finally:
+            await upstream.aclose()
+            await client.aclose()
 
         return Response(
-            content=upstream.content,
+            content=content,
             status_code=upstream.status_code,
             headers=out_headers,
         )

@@ -333,6 +333,205 @@ class TestResendOtp:
         assert getattr(exc.value, "status_code", None) == 400
 
 
+class TestPasswordResetAndChangePassword:
+    @pytest.mark.asyncio
+    async def test_reset_rate_limit_isolated_by_email_not_ip(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from app.security import rate_limit
+
+        class FakeRedis:
+            def __init__(self):
+                self.keys = []
+
+            async def incr(self, key):
+                self.keys.append(key)
+                return 1
+
+            async def expire(self, *_args):
+                pass
+
+            async def aclose(self):
+                pass
+
+        redis = FakeRedis()
+        monkeypatch.setattr(rate_limit.Redis, "from_url", lambda *_args, **_kwargs: redis)
+
+        for ip, email in (
+            ("192.0.2.10", "first@example.com"),
+            ("192.0.2.10", "second@example.com"),
+            ("198.51.100.20", "first@example.com"),
+        ):
+            request = SimpleNamespace(client=SimpleNamespace(host=ip))
+            await rate_limit.enforce_rate_limit(
+                request,
+                scope="forgot-password-resend",
+                limit=1,
+                window_seconds=60,
+                identity=email,
+                identity_only=True,
+            )
+
+        assert redis.keys[0] != redis.keys[1]
+        assert redis.keys[0] == redis.keys[2]
+        assert "first@example.com" not in redis.keys[0]
+
+    def test_wrong_current_password_returns_validation_error(self):
+        request = auth_routes.ChangePasswordRequest(
+            current_password="wrong-password",
+            new_password="NewPassword!2026",
+        )
+        user = {"user_id": "usr_user1", "password_hash": "stored-hash"}
+        with patch("app.api.routes.auth.verify_password", return_value=False):
+            with pytest.raises(HTTPException) as exc:
+                _run(auth_routes.change_own_password(request, user))
+
+        assert exc.value.status_code == 400
+        assert exc.value.detail == "Current password is incorrect"
+
+    def test_incorrect_reset_code_is_rejected_before_password_step(self):
+        user = dict(_unverified_row(), is_active=True)
+        request = auth_routes.VerifyResetCodeRequest(
+            email="newuser@example.com",
+            code="123456",
+        )
+        with (
+            patch("app.api.routes.auth.enforce_rate_limit", new_callable=AsyncMock),
+            patch("app.api.routes.auth.pg_client.get_user_by_email", new_callable=AsyncMock, return_value=user),
+            patch("app.api.routes.auth.pg_client.is_valid_verification_code", new_callable=AsyncMock, return_value=False),
+        ):
+            with pytest.raises(HTTPException) as exc:
+                _run(auth_routes.verify_password_reset_code(request, _stub_request()))
+
+        assert exc.value.status_code == 400
+        assert exc.value.detail.startswith("Invalid code entered.")
+
+    def test_valid_reset_code_allows_password_step(self):
+        user = dict(_unverified_row(), is_active=True)
+        request = auth_routes.VerifyResetCodeRequest(
+            email="newuser@example.com",
+            code="123456",
+        )
+        rate_limit = AsyncMock()
+        with (
+            patch("app.api.routes.auth.enforce_rate_limit", rate_limit),
+            patch("app.api.routes.auth.pg_client.get_user_by_email", new_callable=AsyncMock, return_value=user),
+            patch("app.api.routes.auth.pg_client.is_valid_verification_code", new_callable=AsyncMock, return_value=True),
+        ):
+            body = _run(auth_routes.verify_password_reset_code(request, _stub_request()))
+
+        assert body["message"] == "Reset code verified"
+        rate_limit.assert_awaited_once()
+        assert rate_limit.await_args.kwargs["scope"] == "password-reset-code-verify"
+        assert rate_limit.await_args.kwargs["identity"] == "newuser@example.com"
+        assert rate_limit.await_args.kwargs["identity_only"] is True
+
+    def test_reset_code_uses_ten_minute_expiry(self, monkeypatch):
+        user = dict(_unverified_row(), is_active=True)
+        request = auth_routes.SendResetCodeRequest(email="newuser@example.com")
+        store_token = AsyncMock()
+        rate_limit = AsyncMock()
+        with (
+            patch("app.api.routes.auth.enforce_rate_limit", rate_limit),
+            patch("app.api.routes.auth.pg_client.get_user_by_email", new_callable=AsyncMock, return_value=user),
+            patch("app.api.routes.auth.pg_client.store_password_reset_token", store_token),
+            patch("app.api.routes.auth.send_security_code_email", new_callable=AsyncMock) as send_code,
+            patch.object(auth_routes.settings, "PASSWORD_RESET_EXPIRE_MINUTES", 10),
+        ):
+            body = _run(auth_routes.forgot_password(request, _stub_request()))
+
+        assert body["expires_in_seconds"] == 600
+        assert body["resend_after_seconds"] == 60
+        assert store_token.await_args.args[2] == 10
+        send_code.assert_awaited_once()
+        assert send_code.await_args.args[0] == user["email"]
+        assert len(send_code.await_args.args[1]) == 6
+        assert rate_limit.await_count == 2
+        cooldown, hourly_limit = rate_limit.await_args_list
+        assert cooldown.kwargs["scope"] == "forgot-password-resend"
+        assert cooldown.kwargs["identity"] == "newuser@example.com"
+        assert cooldown.kwargs["identity_only"] is True
+        assert cooldown.kwargs["window_seconds"] == 60
+        assert hourly_limit.kwargs["scope"] == "forgot-password"
+        assert hourly_limit.kwargs["identity"] == "newuser@example.com"
+
+    def test_reset_code_email_has_branded_html_and_plain_text_fallback(self, monkeypatch):
+        from app.services import email_service
+
+        sent = []
+        monkeypatch.setattr(
+            email_service,
+            "_send_html_email",
+            lambda *args: sent.append(args),
+        )
+        monkeypatch.setattr(email_service.settings, "PASSWORD_RESET_EXPIRE_MINUTES", 10)
+
+        _run(email_service.send_security_code_email("user@example.com", "123456", "password_reset"))
+
+        assert len(sent) == 1
+        email, subject, text_body, html_body, inline_images = sent[0]
+        assert email == "user@example.com"
+        assert "password reset" in subject.lower()
+        assert "123456" in text_body and "10 minutes" in text_body
+        assert text_body.startswith("Your DukaScraper password reset code is 123456.")
+        assert "Your reset code:" in html_body and "123456" in html_body
+        assert "123456" in html_body and "10 minutes" in html_body
+        assert "ACCOUNT SECURITY" in html_body and "<table" in html_body
+        assert "<img src=\"cid:duka-logo\"" in html_body
+        assert inline_images["duka-logo"][0]
+
+    def test_html_email_attaches_inline_logo(self, monkeypatch):
+        from app.services import email_service
+
+        sent_messages = []
+
+        class FakeSmtp:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def starttls(self):
+                pass
+
+            def login(self, *_args):
+                pass
+
+            def send_message(self, message):
+                sent_messages.append(message)
+
+        monkeypatch.setattr(email_service.smtplib, "SMTP", FakeSmtp)
+        monkeypatch.setattr(email_service.settings, "SMTP_HOST", "smtp.example.com")
+        monkeypatch.setattr(email_service.settings, "SMTP_USERNAME", "mailer")
+        monkeypatch.setattr(email_service.settings, "SMTP_PASSWORD", "test-password")
+        monkeypatch.setattr(email_service.settings, "SMTP_FROM_EMAIL", "mailer@example.com")
+
+        email_service._send_html_email(
+            "user@example.com",
+            "Reset code",
+            "Code: 123456",
+            '<img src="cid:duka-logo">',
+            {"duka-logo": (b"png-data", "image", "png")},
+        )
+
+        html_part = next(
+            part for part in sent_messages[0].walk()
+            if part.get_content_type() == "text/html"
+        )
+        logo_part = next(
+            part for part in sent_messages[0].walk()
+            if part.get_content_maintype() == "image"
+        )
+        assert "cid:duka-logo" in html_part.get_content()
+        assert logo_part["Content-ID"] == "<duka-logo>"
+        assert logo_part.get_filename() == "dukascraper-email-logo.png"
+        assert logo_part.get_content_disposition() == "inline"
+
+
 class TestPgClientCodeSemantics:
     """consume_verification_code: single-use, expiry-aware, atomic UPDATE."""
 

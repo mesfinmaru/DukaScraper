@@ -12,6 +12,7 @@ import {
   Waypoints,
 } from "lucide-react"
 import { PieChart, Pie, Cell, Tooltip } from "recharts"
+import { SeverityTrendChart } from "../components/SeverityTrendChart"
 import { api } from "../api"
 import { useAuth } from "../config"
 import { JOB_STATUSES } from "../types"
@@ -21,12 +22,12 @@ import { EmptyState, ErrorBanner, LoadingBlock, PageHeader, StatusBadge } from "
 import { useAutoRefresh } from "../useAutoRefresh"
 
 const STATUS_COLORS: Record<string, string> = {
-  pending: "#f59e0b",
-  running: "#38bdf8",
-  completed: "#34d399",
-  failed: "#fb7185",
-  skipped: "#94a3b8",
-  needs_review: "#a78bfa",
+  pending: "var(--chart-status-pending)",
+  running: "var(--chart-status-running)",
+  completed: "var(--chart-status-completed)",
+  failed: "var(--chart-status-failed)",
+  skipped: "var(--chart-status-skipped)",
+  needs_review: "var(--chart-status-review)",
 }
 
 function StatCard({
@@ -62,6 +63,12 @@ function ThreatSeverityCard({ threats }: { threats: ThreatAnalyticsResponse | nu
   const total = threats?.total ?? 0
   const share = total > 0 ? ((flagged / total) * 100).toFixed(1) : "0.0"
   const critical = flagged > 0 && count(4) === 0
+  // Percentage of the flagged total at each severity level — the "comparison"
+  // the line chart below plots. Zero-total jobs yield an all-zero series.
+  const distribution = [1, 2, 3, 4, 5].map((level) => ({
+    level,
+    value: total > 0 ? (count(level) / total) * 100 : 0,
+  }))
 
   return (
     <div className="card flex flex-col p-5">
@@ -96,11 +103,11 @@ function ThreatSeverityCard({ threats }: { threats: ThreatAnalyticsResponse | nu
         <span className="text-xs tracking-wider text-slate-500 uppercase">threats flagged</span>
       </div>
 
-      <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-        <div
-          className="h-full rounded-full bg-gradient-to-r from-amber-500 to-rose-500 transition-all duration-500"
-          style={{ width: `${Math.min(100, Math.max(0, Number(share)))}%` }}
-        />
+      <div className="mt-4">
+        <p className="mb-1 text-[11px] tracking-wider text-slate-500 uppercase">
+          Share by severity
+        </p>
+        <SeverityTrendChart data={distribution} unit="%" />
       </div>
 
       <div className="mt-3 flex items-center justify-between">
@@ -121,14 +128,14 @@ function StatusDonut({ data }: { data: { name: string; value: number }[] }) {
   const total = data.reduce((sum, d) => sum + d.value, 0)
   if (!total) {
     return (
-      <div className="flex h-48 items-center justify-center text-sm text-slate-600">
+      <div className="flex min-h-48 flex-1 items-center justify-center text-sm text-slate-600">
         No jobs yet
       </div>
     )
   }
   return (
-    <div className="relative h-48">
-      <div className="absolute inset-y-0 left-0 right-44 sm:right-52 flex items-center justify-center">
+    <div className="flex min-h-48 flex-1 items-center justify-center gap-4 sm:gap-6">
+      <div className="relative h-48 w-48 shrink-0">
         <PieChart width={192} height={192}>
           <Pie
             data={data}
@@ -142,31 +149,31 @@ function StatusDonut({ data }: { data: { name: string; value: number }[] }) {
             strokeWidth={0}
           >
             {data.map((d) => (
-              <Cell key={d.name} fill={STATUS_COLORS[d.name] ?? "#64748b"} />
+              <Cell key={d.name} fill={STATUS_COLORS[d.name] ?? "var(--chart-axis)"} />
             ))}
           </Pie>
           <Tooltip
             contentStyle={{
-              background: "#0a120c",
-              border: "1px solid #1d3926",
+              background: "var(--chart-tooltip-bg)",
+              border: "1px solid var(--chart-tooltip-border)",
               borderRadius: 8,
               fontSize: 12,
-              color: "#90c699",
+              color: "var(--chart-tooltip-label)",
             }}
-            itemStyle={{ color: "#d6eeda" }}
+            itemStyle={{ color: "var(--chart-tooltip-text)" }}
           />
         </PieChart>
+        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
+          <span className="text-2xl font-bold text-slate-100">{formatNumber(total)}</span>
+          <span className="text-[11px] tracking-wider text-slate-500 uppercase">jobs</span>
+        </div>
       </div>
-      <div className="pointer-events-none absolute inset-y-0 left-0 right-44 sm:right-52 flex flex-col items-center justify-center">
-        <span className="text-2xl font-bold text-slate-100">{formatNumber(total)}</span>
-        <span className="text-[11px] tracking-wider text-slate-500 uppercase">jobs</span>
-      </div>
-      <div className="absolute inset-y-0 right-0 w-44 sm:w-52 flex flex-col justify-center gap-1.5">
+      <div className="flex min-w-0 flex-col justify-center gap-1.5">
         {data.map((d) => (
           <span key={d.name} className="inline-flex items-center gap-1.5 text-xs text-slate-400">
             <span
               className="h-2 w-2 shrink-0 rounded-full"
-              style={{ background: STATUS_COLORS[d.name] ?? "#64748b" }}
+              style={{ background: STATUS_COLORS[d.name] ?? "var(--chart-axis)" }}
             />
             {d.name.replace("_", " ")} ({d.value})
           </span>
@@ -205,7 +212,7 @@ export default function Dashboard() {
     try {
       setThreats(await api.getThreatAnalytics())
     } catch {
-      setThreats(null)
+      // Keep the last successful snapshot during a transient refresh failure.
     }
   }, [])
 
@@ -223,7 +230,10 @@ export default function Dashboard() {
   const jobs = useMemo(() => data?.jobs ?? [], [data])
   const sorted = useMemo(
     () =>
-      [...jobs].sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? "")),
+      [...jobs].sort((a, b) =>
+        Number(b.status === "running") - Number(a.status === "running") ||
+        (b.created_at ?? "").localeCompare(a.created_at ?? ""),
+      ),
     [jobs],
   )
   const counts = useMemo(() => {
@@ -267,7 +277,7 @@ export default function Dashboard() {
               tone="bg-sky-500/15"
             />
             <StatCard
-              label="Active(pending+running)"
+              label="Active jobs"
               value={activeCount}
               icon={<Clock3 className="h-5 w-5 text-amber-500" />}
               tone="bg-amber-500/15"
@@ -286,8 +296,8 @@ export default function Dashboard() {
             />
           </div>
 
-          <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-2">
-            <div className="card p-5">
+          <div className="grid grid-cols-1 items-stretch gap-5 lg:grid-cols-2">
+            <div className="card flex h-full flex-col p-5">
               <div className="mb-2 flex items-center justify-between">
                 <h2 className="text-sm font-semibold text-slate-200">Jobs by status</h2>
                 <Link to="/jobs" className="text-xs text-indigo-400 hover:text-indigo-300">
@@ -306,8 +316,8 @@ export default function Dashboard() {
             </div>
             {sorted.length === 0 ? (
               <EmptyState
-                title="No jobs submitted yet"
-                hint="Trigger your first crawl from the New Crawl page and it will appear here."
+                title="No jobs yet"
+                hint="Start a crawl to see jobs here."
                 icon={<Search className="h-8 w-8" />}
               />
             ) : (

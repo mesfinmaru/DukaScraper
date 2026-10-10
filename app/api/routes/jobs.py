@@ -1,4 +1,5 @@
 from typing import Any, Literal
+from urllib.parse import unquote, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, HttpUrl
@@ -10,6 +11,18 @@ from app.security.auth import ensure_owner_or_admin, get_current_user, require_a
 from app.storage.postgres.client import pg_client
 
 router = APIRouter()
+
+
+def _site_name_for_job(url: str) -> str:
+    """Return a useful Site label for crawls and topic-discovery jobs."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return site_from_url(url)
+    if parsed.scheme.lower() == "search":
+        topic = unquote(parsed.path.lstrip("/")).strip()
+        return topic or "Discovery"
+    return site_from_url(url)
 
 
 class ScrapeRequest(BaseModel):
@@ -37,6 +50,15 @@ class ScrapeRequest(BaseModel):
     language: str = Field(
         "en",
         description="Language of the content to be scraped ('en', 'am', or 'all' for any language).",
+    )
+    datatype: Literal["all", "html", "pdf", "document", "audio"] = Field(
+        "all",
+        description=(
+            "Content type to crawl. 'all' (default) follows and captures "
+            "anything; a specific type restricts the crawl to that content - "
+            "'audio' captures only audio (transcribed), 'pdf' only PDFs, etc. "
+            "HTML pages are still traversed for matching links but not stored."
+        ),
     )
     worker_override: str | None = Field(
         None,
@@ -113,6 +135,15 @@ class BatchScrapeRequest(BaseModel):
     urls: list[HttpUrl] = Field(..., min_length=1, max_length=500)
     user_id: str
     language: str = "en"
+    datatype: Literal["all", "html", "pdf", "document", "audio"] = Field(
+        "all",
+        description=(
+            "Content type to crawl. 'all' (default) follows and captures "
+            "anything; a specific type restricts the crawl to that content - "
+            "'audio' captures only audio (transcribed), 'pdf' only PDFs, etc. "
+            "HTML pages are still traversed for matching links but not stored."
+        ),
+    )
     worker_override: str | None = None
     max_depth: int = 5
     recursive_config: dict[str, Any] = Field(default_factory=dict)
@@ -141,7 +172,7 @@ def _job_summary(row) -> dict:
     return {
         "job_id": row["job_id"],
         "url": url,
-        "site_name": site_from_url(url),
+        "site_name": _site_name_for_job(url),
         "status": row["status"],
         "user_id": row["user_id"] if "user_id" in keys else None,
         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
@@ -174,6 +205,7 @@ async def trigger_scrape_job(
             user_id=effective_user_id,
             url=str(request.url),
             language=request.language,
+            datatype=request.datatype,
             worker_override=request.worker_override,
             max_depth=request.max_depth,
             recursive_config=request.recursive_config,
@@ -218,6 +250,7 @@ async def trigger_discovery_job(
             query=request.query,
             network=request.network,
             language=request.language,
+            datatype=request.datatype,
             max_results=request.max_results,
             max_depth=request.max_depth,
             recursive_config=request.recursive_config,
@@ -264,6 +297,7 @@ async def trigger_batch(
                 user_id=effective_user_id,
                 url=str(url),
                 language=request.language,
+                datatype=request.datatype,
                 worker_override=request.worker_override,
                 max_depth=request.max_depth,
                 recursive_config=request.recursive_config,
@@ -598,15 +632,27 @@ async def get_job_status(job_id: str, user: dict = Depends(get_current_user)):
     if not failure_reason and job["status"] in ("failed", "needs_review"):
         failure_reason = await pg_client.get_job_failure_reason(job_id)
 
+    # A skipped job did not fail, but it still has to say what it was looking
+    # for and what it found, or "Skipped" reads like something went wrong.
+    status_note = None
+    if job["status"] == "skipped":
+        status_note = await pg_client.get_job_status_note(job_id)
+    task_summary = await pg_client.get_job_task_summary(job_id)
+
     return {
         "job_id": job["job_id"],
         "user_id": job["user_id"],
         "url": job["url"],
-        "site_name": site_from_url(job["url"]),
+        "site_name": _site_name_for_job(job["url"]),
         "language": job["language"],
+        "datatype": job.get("datatype") or "all",
         "status": job["status"],
         "assignment_reason": job.get("assignment_reason"),
         "failure_reason": failure_reason or None,
+        "status_note": status_note or None,
+        "active_tasks": int(job.get("active_tasks") or 0),
+        "queued_tasks": task_summary["queued"],
+        "running_tasks": task_summary["running"],
         "created_at": job["created_at"].isoformat() if job["created_at"] else None,
         "completed_at": job["completed_at"].isoformat() if job["completed_at"] else None,
     }
@@ -657,6 +703,26 @@ async def resume_job(job_id: str, user: dict = Depends(get_current_user)):
         "job_id": job_id,
         "status": status,
         "message": "Resumed where it left off.",
+    }
+
+
+@router.post("/{job_id}/cancel", response_model=dict)
+async def cancel_job(job_id: str, user: dict = Depends(get_current_user)):
+    """Permanently cancel a job and delete its stored data from the system."""
+    job = await pg_client.get_job(job_id)
+    if job:
+        ensure_owner_or_admin(owner_id=job["user_id"], user=user)
+        if job["status"] in ("completed", "failed", "skipped", "needs_review"):
+            raise HTTPException(status_code=409, detail="This job has already ended and cannot be cancelled.")
+
+    cancelled = await pg_client.cancel_job(job_id)
+    if not cancelled:
+        raise HTTPException(status_code=409, detail="This job could not be cancelled.")
+
+    return {
+        "job_id": job_id,
+        "status": "cancelled",
+        "message": "Job cancelled and removed from the system.",
     }
 
 
@@ -714,3 +780,43 @@ async def retry_job(job_id: str, request: RetryJobRequest, user: dict = Depends(
     result["retry_of"] = job_id
     result["message"] = f"Job retried — new job created for {job['url']}"
     return result
+
+
+class ResubmitSitesRequest(BaseModel):
+    """Re-crawl specific failed sites *inside* the same job.
+
+    Unlike ``/retry`` (which creates a new job), this re-publishes the URLs as
+    CrawlRequests carrying the job's own id, so the sites re-appear in the
+    job's site-progress feed and the failed count resets to zero.
+    """
+    urls: list[HttpUrl] = Field(..., min_length=1, max_length=100)
+    max_depth: int = Field(5, description="Max recursion depth for the resubmitted sites")
+
+
+@router.post("/{job_id}/resubmit-failed", response_model=dict)
+async def resubmit_failed_sites(
+    job_id: str, request: ResubmitSitesRequest, user: dict = Depends(get_current_user)
+):
+    """Requeue the given failed sites within this job (no new job is created).
+
+    Regular users may only resubmit sites on their own jobs; admins on any.
+    Returns the number of sites actually requeued.
+    """
+    job = await pg_client.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    ensure_owner_or_admin(owner_id=job["user_id"], user=user)
+
+    from app.pipeline.main import resubmit_job_sites
+
+    try:
+        return await resubmit_job_sites(
+            job_id=job_id,
+            urls=[str(u) for u in request.urls],
+            max_depth=request.max_depth,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to resubmit sites for job {job_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Something went wrong. Please try again.")

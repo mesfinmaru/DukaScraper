@@ -10,6 +10,7 @@ generating pre-signed download URLs.
 from __future__ import annotations
 
 import io
+import re
 import zipfile
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -17,6 +18,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.common.logger.logger import logger
+from app.common.utils.minio_naming import site_from_url
 from app.security.auth import ensure_owner_or_admin, get_current_user
 from app.security.scope import visible_job_ids
 from app.storage.minio.client import minio_client
@@ -302,8 +304,14 @@ async def download_export(
     if not objects:
         raise HTTPException(status_code=404, detail="This export has no stored files.")
 
-    site = prefix.rsplit("/", 1)[-1] or "export"
-    filename = f"{site}-{export['export_type']}.zip"
+    segments = prefix.strip("/").split("/")
+    site = segments[0] if segments and not re.fullmatch(r"JOB\d+", segments[0], re.IGNORECASE) else ""
+    job_id = str(export["job_id"]).upper()
+    if not site:
+        job = await pg_client.get_job(job_id)
+        site = site_from_url(job.get("url") if job else None)
+    site = re.sub(r"[^A-Za-z0-9.-]+", "-", site).strip("-.") or "unknown"
+    filename = f"duka-exported_{site.lower()}_{job_id}.zip"
     return StreamingResponse(
         io.BytesIO(payload),
         media_type="application/zip",

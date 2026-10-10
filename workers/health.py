@@ -31,6 +31,7 @@ class HealthServer:
         self._start_time = time.monotonic()
         self._ready = False
         self._shutting_down = False
+        self._active_tasks = 0
         self._runner: web.AppRunner | None = None
 
     # ------------------------------------------------------------------
@@ -57,6 +58,25 @@ class HealthServer:
     def mark_ready(self) -> None:
         self._ready = True
 
+    def task_started(self) -> None:
+        self._active_tasks += 1
+
+    def task_finished(self) -> None:
+        self._active_tasks = max(0, self._active_tasks - 1)
+
+    def track_task(self, task: asyncio.Task) -> asyncio.Task:
+        self.task_started()
+        task.add_done_callback(lambda _: self.task_finished())
+        return task
+
+    @property
+    def active_tasks(self) -> int:
+        return self._active_tasks
+
+    @property
+    def activity(self) -> str:
+        return "working" if self._active_tasks > 0 else "ready"
+
     # ------------------------------------------------------------------
     # Handlers
     # ------------------------------------------------------------------
@@ -70,6 +90,8 @@ class HealthServer:
         return web.json_response({
             "status": "healthy",
             "worker": self.worker_name,
+            "activity": self.activity,
+            "active_tasks": self.active_tasks,
             "uptime_seconds": round(time.monotonic() - self._start_time, 2),
         })
 
@@ -78,6 +100,8 @@ class HealthServer:
             return web.json_response({
                 "status": "ready",
                 "worker": self.worker_name,
+                "activity": self.activity,
+                "active_tasks": self.active_tasks,
             })
         return web.json_response(
             {"status": "not_ready", "worker": self.worker_name},

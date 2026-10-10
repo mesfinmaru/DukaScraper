@@ -436,10 +436,10 @@ class TestFanOut:
                 {"url": PUBLIC_A}, {"url": PUBLIC_B}
             ]}),
         })
-        register = AsyncMock()
-        complete = AsyncMock()
-        monkeypatch.setattr(pg_client, "register_job_tasks", register)
-        monkeypatch.setattr(pg_client, "complete_job_task", complete)
+        persisted = AsyncMock(side_effect=lambda **kwargs: (kwargs["task_id"], True))
+        monkeypatch.setattr(pg_client, "create_durable_job_task", persisted)
+        monkeypatch.setattr(pg_client, "mark_durable_job_task_dispatched", AsyncMock())
+        monkeypatch.setattr(pg_client, "allocate_item_id", AsyncMock(return_value="ITEM1"))
 
         producer = _FakeProducer()
         result = await svc.fan_out(
@@ -449,7 +449,7 @@ class TestFanOut:
         )
 
         assert result == {"seeds": 2, "queued": 2}
-        register.assert_awaited_once_with("JOB1", 2)
+        assert persisted.await_count == 2
         assert len(producer.sent) == 2
         for topic, value, key in producer.sent:
             assert topic == "crawl.requests"
@@ -464,8 +464,7 @@ class TestFanOut:
         svc = TopicDiscoveryService(
             engines_path=_write_config(tmp_path, {"surface": {"engines": []}})
         )
-        monkeypatch.setattr(pg_client, "register_job_tasks", AsyncMock())
-        monkeypatch.setattr(pg_client, "complete_job_task", AsyncMock())
+        monkeypatch.setattr(pg_client, "create_durable_job_task", AsyncMock())
         producer = _FakeProducer()
         result = await svc.fan_out(
             producer, SearchRequest(job_id="JOB1", query="q"), "crawl.requests"

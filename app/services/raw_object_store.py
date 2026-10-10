@@ -11,7 +11,7 @@ meant fetching it from the third party again.
 The contract this module enforces:
 
   * **raw** = the bytes the server sent, unmodified, named with their real
-    extension (``site/JOB.._ITEM...flac``), stored with their real content type.
+    extension (``site/JOB.../ITEM....flac``), stored with their real content type.
   * **parsed** = derived text/JSON, owned by the parser and the parsed bucket.
 
 Writes are idempotent and additive: a worker that already put the raw object in
@@ -75,6 +75,10 @@ class RawObjectRef:
         return self.object_name.rsplit(".", 1)[-1].lower() if "." in self.object_name else ""
 
 
+class RawObjectStoreError(RuntimeError):
+    """Raised when an original payload cannot be archived after retries."""
+
+
 def default_content_type(suffix: str) -> str:
     """Reverse of :func:`raw_suffix` for the common cases."""
     return {
@@ -136,13 +140,12 @@ class RawObjectStore:
             sha256=hashlib.sha256(payload).hexdigest(),
         )
 
-    async def put(self, ref: RawObjectRef, payload: bytes) -> RawObjectRef | None:
-        """Upload *payload* to the raw bucket. Returns None when storage fails.
+    async def put(self, ref: RawObjectRef, payload: bytes) -> RawObjectRef:
+        """Upload *payload* to the raw bucket, retrying transient failures.
 
-        Failure is non-fatal by design: a job whose text is safely parsed must
-        not be marked failed because the archival copy did not land. The caller
-        logs it, and the item's ``raw_*`` columns stay NULL, which is honest
-        about what is actually stored.
+        A text result is not a successful ingestion when the original file is
+        missing, so exhausted retries raise instead of publishing a broken raw
+        object path downstream.
         """
 
         def _put() -> None:
@@ -157,14 +160,25 @@ class RawObjectStore:
                 content_type=ref.content_type,
             )
 
-        try:
-            await asyncio.to_thread(_put)
-        except Exception as exc:
-            logger.error(
-                "Failed to store raw payload %s/%s: %s: %s",
-                ref.bucket, ref.object_name, type(exc).__name__, exc,
-            )
-            return None
+        for attempt in range(1, 4):
+            try:
+                await asyncio.to_thread(_put)
+                break
+            except Exception as exc:
+                if attempt == 3:
+                    logger.error(
+                        "Failed to store raw payload %s/%s after %d attempts: %s: %s",
+                        ref.bucket, ref.object_name, attempt, type(exc).__name__, exc,
+                    )
+                    raise RawObjectStoreError(
+                        f"could not archive original payload {ref.bucket}/{ref.object_name}"
+                    ) from exc
+                delay = 0.25 * (2 ** (attempt - 1))
+                logger.warning(
+                    "Raw upload attempt %d/3 failed for %s/%s (%s: %s); retrying in %.2fs",
+                    attempt, ref.bucket, ref.object_name, type(exc).__name__, exc, delay,
+                )
+                await asyncio.sleep(delay)
         logger.info(
             "Stored raw payload %s/%s (%d bytes)", ref.bucket, ref.object_name, len(payload)
         )
@@ -224,7 +238,11 @@ class RawObjectStore:
         content_type: str | None = None,
         site: str | None = None,
     ) -> RawObjectRef | None:
-        """Build the reference for *payload* and upload it in one step."""
+        """Build the reference for *payload* and upload it in one step.
+
+        Empty payloads have no raw object and return ``None``. Upload failures
+        raise :class:`RawObjectStoreError` after retries.
+        """
         if not payload:
             return None
         ref = self.build_ref(

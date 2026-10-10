@@ -73,8 +73,9 @@ async def test_children_inherit_auth_job_params() -> None:
 
     with patch.object(rcs, "DedupService") as dedup_cls, \
          patch.object(rcs, "LinkExtractionService") as link_cls, \
-         patch.object(rcs.pg_client, "register_job_tasks", new=AsyncMock()), \
-         patch.object(rcs.pg_client, "complete_job_task", new=AsyncMock()):
+            patch.object(rcs.pg_client, "create_durable_job_task", new=AsyncMock(side_effect=lambda **kwargs: (kwargs["task_id"], True))), \
+            patch.object(rcs.pg_client, "mark_durable_job_task_dispatched", new=AsyncMock()), \
+            patch.object(rcs.pg_client, "allocate_item_id", new=AsyncMock(return_value="ITEM1")):
         dedup_cls.return_value.is_visited = AsyncMock(return_value=False)
         dedup_cls.return_value.mark_visited = AsyncMock()
         dedup_cls.return_value.cleanup = AsyncMock()
@@ -123,8 +124,9 @@ async def test_children_without_auth_params_stay_empty() -> None:
 
     with patch.object(rcs, "DedupService") as dedup_cls, \
          patch.object(rcs, "LinkExtractionService") as link_cls, \
-         patch.object(rcs.pg_client, "register_job_tasks", new=AsyncMock()), \
-         patch.object(rcs.pg_client, "complete_job_task", new=AsyncMock()):
+            patch.object(rcs.pg_client, "create_durable_job_task", new=AsyncMock(side_effect=lambda **kwargs: (kwargs["task_id"], True))), \
+            patch.object(rcs.pg_client, "mark_durable_job_task_dispatched", new=AsyncMock()), \
+            patch.object(rcs.pg_client, "allocate_item_id", new=AsyncMock(return_value="ITEM1")):
         dedup_cls.return_value.is_visited = AsyncMock(return_value=False)
         dedup_cls.return_value.mark_visited = AsyncMock()
         dedup_cls.return_value.cleanup = AsyncMock()

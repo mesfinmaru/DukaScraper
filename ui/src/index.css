@@ -128,6 +128,28 @@
   --color-violet-950: #faf9ff;
 }
 
+:root {
+  color-scheme: dark;
+  --chart-grid: #1e293b;
+  --chart-axis: #64748b;
+  --chart-tooltip-bg: #0a120c;
+  --chart-tooltip-border: #1d3926;
+  --chart-tooltip-text: #d6eeda;
+  --chart-tooltip-label: #90c699;
+  --chart-warning: #f59e0b;
+  --chart-series-1: #38bdf8;
+  --chart-series-2: #34d399;
+  --chart-series-3: #fbbf24;
+  --chart-series-4: #fb7185;
+  --chart-series-5: #a78bfa;
+  --chart-status-pending: #f59e0b;
+  --chart-status-running: #38bdf8;
+  --chart-status-completed: #34d399;
+  --chart-status-failed: #fb7185;
+  --chart-status-skipped: #94a3b8;
+  --chart-status-review: #a78bfa;
+}
+
 @layer base {
   html {
     @apply antialiased;
@@ -150,6 +172,20 @@
     @apply tracking-tight;
     color: #d6eeda;
     text-shadow: 0 0 18px rgba(60, 225, 118, 0.25);
+  }
+  button {
+    /* Keep every action control aligned consistently, whether it contains an
+       icon, text, or both. Inline flex also gives icon-only buttons a stable
+       center point instead of letting their SVGs drift on the text baseline. */
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    vertical-align: middle;
+    line-height: 1;
+  }
+  button > svg {
+    flex-shrink: 0;
   }
   ::selection {
     @apply bg-slate-400/40;
@@ -182,6 +218,9 @@ mark {
 @layer components {
   .card {
     @apply rounded-xl border border-slate-800/90 bg-slate-950/70 text-slate-300 backdrop-blur-md;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     box-shadow:
       0 0 0 1px rgba(34, 197, 94, 0.05),
       0 8px 30px rgba(0, 0, 0, 0.55),
@@ -244,6 +283,25 @@ mark {
    friendly values, then patches the hardcoded dark styles. */
 
 html.light {
+  color-scheme: light;
+  --chart-grid: #d5e1d8;
+  --chart-axis: #52645a;
+  --chart-tooltip-bg: #ffffff;
+  --chart-tooltip-border: #aebfb3;
+  --chart-tooltip-text: #17251c;
+  --chart-tooltip-label: #365c40;
+  --chart-warning: #9a5b00;
+  --chart-series-1: #0369a1;
+  --chart-series-2: #15803d;
+  --chart-series-3: #a16207;
+  --chart-series-4: #be123c;
+  --chart-series-5: #6d28d9;
+  --chart-status-pending: #a16207;
+  --chart-status-running: #0369a1;
+  --chart-status-completed: #15803d;
+  --chart-status-failed: #be123c;
+  --chart-status-skipped: #64748b;
+  --chart-status-review: #6d28d9;
   --color-slate-50: #050b08;
   --color-slate-100: #10201a;
   --color-slate-200: #1d3926;
@@ -274,7 +332,7 @@ html.light {
   --color-indigo-300: #72d59a;
   --color-indigo-400: #48c07b;
   --color-indigo-500: #2aa862;
-  --color-indigo-600: #1f8f52;
+  --color-indigo-600: #166534;
   --color-indigo-700: #1a7543;
   --color-indigo-800: #155635;
   --color-indigo-900: #0f3c25;
@@ -367,7 +425,113 @@ html.light h1,
 html.light h2,
 html.light h3 {
   color: #10201a;
-  text-shadow: 0 0 18px rgba(31, 143, 82, 0.12);
+  text-shadow: none;
+}
+
+html.light .page-header {
+  background-color: #f4faf6;
+  background-image:
+    radial-gradient(1200px 600px at 15% -10%, rgba(42, 168, 98, 0.1), transparent 60%),
+    radial-gradient(1000px 500px at 100% 0%, rgba(42, 168, 98, 0.07), transparent 55%),
+    linear-gradient(rgba(42, 168, 98, 0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(42, 168, 98, 0.04) 1px, transparent 1px);
+  background-size: auto, auto, 42px 42px, 42px 42px;
+  background-attachment: fixed;
+  border-color: rgba(180, 221, 187, 0.8);
+}
+
+/* Muted/status text needs darker values than the same stops use for surfaces. */
+html.light .text-slate-500,
+html.light .text-gray-500 {
+  color: #365c40;
+}
+html.light .text-slate-600,
+html.light .text-gray-600 {
+  color: #2d5036;
+}
+html.light .text-slate-700,
+html.light .text-gray-700 {
+  color: #24452e;
+}
+html.light .text-slate-800,
+html.light .text-gray-800 {
+  color: #1d3926;
+}
+html.light .text-slate-900,
+html.light .text-gray-900 {
+  color: #10201a;
+}
+html.light .text-slate-950,
+html.light .text-gray-950 {
+  color: #10201a;
+}
+html.light .text-indigo-300,
+html.light .text-indigo-400 {
+  color: #1f7543;
+}
+html.light .text-indigo-50,
+html.light .text-indigo-100,
+html.light .text-indigo-200 {
+  color: #166534;
+}
+html.light .text-sky-50,
+html.light .text-sky-100,
+html.light .text-sky-200 {
+  color: #14506b;
+}
+html.light .text-emerald-50,
+html.light .text-emerald-100,
+html.light .text-emerald-200 {
+  color: #177244;
+}
+html.light .text-amber-50,
+html.light .text-amber-100,
+html.light .text-amber-200 {
+  color: #7a4f06;
+}
+html.light .text-rose-50,
+html.light .text-rose-100,
+html.light .text-rose-200 {
+  color: #a01818;
+}
+html.light .text-violet-50,
+html.light .text-violet-100,
+html.light .text-violet-200 {
+  color: #5b3db8;
+}
+html.light .text-violet-300,
+html.light .text-violet-400,
+html.light .text-violet-500 {
+  color: #5b3db8;
+}
+html.light .text-cyan-50,
+html.light .text-cyan-100,
+html.light .text-cyan-200 {
+  color: #0e7490;
+}
+html.light .text-cyan-300,
+html.light .text-cyan-400 {
+  color: #0e7490;
+}
+html.light .text-amber-600,
+html.light .text-amber-700 {
+  color: #7a4f06;
+}
+html.light .text-orange-50,
+html.light .text-orange-100,
+html.light .text-orange-200,
+html.light .text-orange-600 {
+  color: #9a4b08;
+}
+html.light .text-orange-400 {
+  color: #b45309;
+}
+html.light .text-orange-300,
+html.light .text-orange-500 {
+  color: #9a4b08;
+}
+html.light .text-lime-500 {
+  color: #4d7c0f;
 }
 
 html.light ::selection {
@@ -393,7 +557,7 @@ html.light .bg-gray-900\/50 {
   background-color: rgba(16, 32, 26, 0.55);
 }
 html.light .bg-black\/70 {
-  background-color: rgba(0, 0, 0, 0.55);
+  background-color: rgba(255, 255, 255, 0.92);
 }
 html.light .bg-black\/80 {
   background-color: #ffffff;
@@ -403,6 +567,9 @@ html.light .bg-black\/90 {
 }
 html.light .bg-black\/95 {
   background-color: rgba(255, 255, 255, 0.97);
+}
+html.light .bg-cyan-600 {
+  background-color: #0e7490;
 }
 html.light .bg-\[\#050b08\] {
   background-color: #eef5f0;
@@ -439,6 +606,10 @@ html.light .input {
   color: #10201a;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.6);
 }
+html.light .input::placeholder {
+  color: #52645a;
+  opacity: 1;
+}
 html.light .input:focus {
   border-color: #2aa862;
   box-shadow:
@@ -452,7 +623,7 @@ html.light .label {
 }
 
 html.light .btn-primary {
-  background-color: #1f8f52;
+  background-color: #166534;
   box-shadow:
     0 0 0 1px rgba(31, 143, 82, 0.3),
     0 0 16px rgba(31, 143, 82, 0.2),
@@ -737,6 +908,15 @@ html.light .health-dot[data-state="down"] {
   color: #fbbf5a;
 }
 
+.connectivity-banner button {
+  color: inherit;
+  border-color: currentColor;
+  background-color: transparent;
+}
+.connectivity-banner button:hover:not(:disabled) {
+  background-color: rgba(245, 158, 11, 0.12);
+}
+
 html.light .msg-error {
   color: #a01818;
   background-color: #fdeaea;
@@ -763,6 +943,9 @@ html.light .msg-success svg {
 }
 html.light .msg-warn svg {
   color: #a86f10;
+}
+html.light .connectivity-banner button:hover:not(:disabled) {
+  background-color: rgba(122, 79, 6, 0.08);
 }
 
 /* Destructive action button, used by the confirm dialog. Separate from
@@ -825,6 +1008,67 @@ html.light .btn-danger:hover:not(:disabled) {
   box-shadow: inset 0 -1px 0 var(--color-slate-800);
 }
 
+/* Table footers (pagination rows, "load more" bars) pin to the bottom of the
+   scroll area the same way headers pin to the top: the next-page control stays
+   visible no matter how far down the rows have gone, while the page itself
+   keeps scrolling normally. */
+.table-scroll > table > tfoot > tr > td {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  background-color: var(--color-slate-950);
+  box-shadow: inset 0 1px 0 var(--color-slate-800);
+}
+
+/* Keep nested table content shrinkable across pages. Long unbroken values wrap
+   inside their cell, while existing `truncate` utilities still provide a
+   single-line end ellipsis where a row needs to stay compact. */
+.table-scroll tbody td {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.table-scroll tbody td > *,
+.table-scroll tbody td .flex > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Filter/action bars that sit directly above a scrollable table (the element
+   immediately following the page header on Jobs, Storage, Users, Analytics)
+   stay put while the rows scroll under them: the dropdown filters never
+   disappear mid-browse. The page itself still scrolls normally — this only
+   pins the toolbar within the flow, at the point where the app header ends. */
+.table-toolbar {
+  position: sticky;
+  top: 3.5rem; /* just under the app header (h-14) */
+  z-index: 20;
+  /* Opaque page background so table rows sliding underneath never bleed
+     through the controls. */
+  background-color: #050b08;
+}
+
+.job-site-label {
+  display: block;
+  max-width: 180px;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+@media (min-width: 640px) {
+  .job-site-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+html.light .table-toolbar {
+  background-color: #eaf4ed;
+  border: 1px solid #b4ddbb;
+  box-shadow: 0 4px 12px rgba(16, 32, 26, 0.08);
+}
+
 /* ==========================================================================
    Responsive tables
    --------------------------------------------------------------------------
@@ -836,6 +1080,51 @@ html.light .btn-danger:hover:not(:disabled) {
    The `min-w-[...]` floors the tables declare are neutralised at the same
    width, because they are what makes the *page* overflow, not just the wrapper.
    ====================================================================== */
+
+@media (max-width: 767px) {
+  html, body, #root {
+    min-height: 100%;
+    overflow-x: hidden;
+  }
+
+  body {
+    background-attachment: scroll;
+  }
+
+  .card {
+    border-radius: 0.8rem;
+  }
+
+  .btn-primary,
+  .btn-secondary,
+  .btn-danger,
+  button[type="button"],
+  button[type="submit"] {
+    min-height: 34px !important;
+    padding-top: 0.5rem !important;
+    padding-bottom: 0.5rem !important;
+    padding-left: 0.75rem !important;
+    padding-right: 0.75rem !important;
+    font-size: 0.75rem !important;
+    line-height: 1.1 !important;
+    min-width: 0;
+  }
+
+  .btn-primary,
+  .btn-secondary,
+  .btn-danger {
+    width: auto;
+  }
+
+  .btn-primary svg,
+  .btn-secondary svg,
+  .btn-danger svg,
+  button[type="button"] svg,
+  button[type="submit"] svg {
+    width: 0.9rem !important;
+    height: 0.9rem !important;
+  }
+}
 
 @media (max-width: 639px) {
   .table-scroll table {
@@ -892,5 +1181,17 @@ html.light .btn-danger:hover:not(:disabled) {
   /* Values are the payload here: let them wrap instead of forcing a width. */
   .table-scroll tbody td > * {
     min-width: 0;
+  }
+
+  .job-site-label {
+    max-width: 100%;
+  }
+
+  .table-toolbar {
+    top: 0;
+  }
+
+  .card, .btn-primary, .btn-secondary, .input {
+    box-shadow: none;
   }
 }

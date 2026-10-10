@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
-    PASSWORD_RESET_EXPIRE_MINUTES: int = 30
+    PASSWORD_RESET_EXPIRE_MINUTES: int = 10
     # The SPA uses a HashRouter, so a deep link MUST carry the hash route or the
     # token lands on the app root and is silently dropped. The token is appended
     # as a query param (`_token_link`), e.g.
@@ -61,12 +61,9 @@ class Settings(BaseSettings):
     SMTP_FROM_EMAIL: str = ""
     SMTP_USE_TLS: bool = True
 
-    # High-severity alerting (severity 4/5). Off by default: the SMTP settings
-    # above are frequently filled in for password resets in an environment that
-    # must not also emit unsolicited intelligence mail. Alerts are always
-    # recorded in the feed and the badge regardless - this switch only controls
-    # whether the owner is emailed.
-    ALERT_EMAILS_ENABLED: bool = False
+    # Alert email is on by default and is a no-op until SMTP is configured.
+    # Set ALERT_EMAILS_ENABLED=false to suppress alert mail in a deployment.
+    ALERT_EMAILS_ENABLED: bool = True
     #: Browser-facing base URL used to deep-link the alert from the email body.
     UI_BASE_URL: str = "http://localhost:5173"
 
@@ -84,6 +81,38 @@ class Settings(BaseSettings):
     CRAWL_SAME_DOMAIN_ONLY: bool = True
     CRAWL_AUTO_EXPAND_DOMAINS: list[str] = []
     OBEY_ROBOTS_TXT: bool = False
+
+    # ==================================================================
+    # Page interaction (pagination / tables / search / frames / AJAX)
+    # ==================================================================
+    # Shared by every crawl worker. The HTTP workers (surface, dark) apply
+    # the parts that need no JavaScript: merging iframe documents, parsing
+    # tables, and following pagination links. The browser worker (deep) also
+    # gets the JavaScript-dependent parts: waiting for AJAX to settle,
+    # expanding "load more"/infinite-scroll listings, driving search forms,
+    # and walking nested frames.
+    PAGE_INTERACTION_ENABLED: bool = True
+    # How many extra listing pages one page may contribute (pagination is
+    # followed read-only, GET only, and never while a bot challenge is
+    # active — the challenge path must stay exactly as it was).
+    PAGE_INTERACTION_MAX_PAGES: int = 3
+    # Hard ceiling on frames harvested from a single page (nested included).
+    PAGE_INTERACTION_MAX_FRAMES: int = 25
+    # Frame nesting depth walked (1 = only direct children).
+    PAGE_INTERACTION_FRAME_DEPTH: int = 3
+    # Longest a single AJAX/mutation settle may take, in milliseconds.
+    PAGE_INTERACTION_SETTLE_MS: int = 6000
+    # Milliseconds of no observable change before a page counts as settled.
+    PAGE_INTERACTION_QUIET_MS: int = 700
+    # "Load more" / infinite-scroll expansions per page.
+    PAGE_INTERACTION_MAX_EXPAND_STEPS: int = 3
+    # Table cells per row ceiling — guards against pathological markup.
+    PAGE_INTERACTION_MAX_TABLE_ROWS: int = 500
+    # Frame budget for the HTTP workers (surface/dark). They have to FETCH each
+    # frame as a separate request, so this is deliberately much smaller than
+    # the browser worker's budget, which reads frames it already has in memory.
+    HTTP_FRAME_MAX_FETCHES: int = 5
+    HTTP_FRAME_MAX_DEPTH: int = 2
 
     # ==================================================================
     # Content Deduplication (3-tier)
@@ -137,6 +166,33 @@ class Settings(BaseSettings):
     # per-message handler). Recursive jobs keep resetting this via their
     # per-site crawl_log entries.
     JOB_STALE_JOB_SECONDS: int = 1800
+    JOB_TASK_DISPATCH_INTERVAL_SECONDS: int = 2
+    JOB_TASK_RESEND_AFTER_SECONDS: int = 30
+    JOB_TASK_LEASE_SECONDS: int = 900
+    JOB_TASK_MAX_ATTEMPTS: int = 5
+
+    # ==================================================================
+    # Outbound internet connectivity (crawler preflight)
+    # ==================================================================
+    # A crawl cannot succeed without an uplink, but a job queued on a host
+    # that has none still lands on Kafka and spins in ``running`` until the
+    # watchdog fails it 30 minutes later. These settings drive the preflight
+    # that both the API (before accepting a job) and the UI (before starting
+    # one) use to refuse a crawl with a clear message instead. Set
+    # CONNECTIVITY_CHECK_ENABLED=false to skip it entirely (offline demos/CI).
+    CONNECTIVITY_CHECK_ENABLED: bool = True
+    # TCP endpoints probed to decide "online". More than one so a single
+    # filtered host is not misread as a total outage; all must fail to be
+    # reported offline. Formats: "1.1.1.1:443", "tcp://host:port".
+    CONNECTIVITY_PROBE_TARGETS: list[str] = [
+        "1.1.1.1:443",
+        "8.8.8.8:443",
+        "9.9.9.9:443",
+    ]
+    CONNECTIVITY_PROBE_TIMEOUT_SECONDS: float = 3.0
+    # A probe result is reused for this long, so queueing a batch does not pay
+    # the probe cost per URL while still noticing a reconnect within seconds.
+    CONNECTIVITY_CACHE_TTL_SECONDS: float = 15.0
 
     # ==================================================================
     # Dark Worker (Tor)

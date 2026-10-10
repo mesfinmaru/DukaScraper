@@ -19,6 +19,8 @@ from app.common.metrics.middleware import PrometheusMiddleware, metrics_endpoint
 from app.pipeline.producer.kafka_producer import kafka_producer
 from app.security.auth import hash_password
 from app.services.job_watchdog import start_job_watchdog, stop_job_watchdog
+from app.services.job_task_queue import start_job_task_dispatcher, stop_job_task_dispatcher
+from app.services.infra_monitor import start_infra_monitor, stop_infra_monitor
 from app.storage.clickhouse.client import ch_client
 from app.storage.elasticsearch.client import es_client
 from app.storage.minio.client import minio_client
@@ -95,6 +97,8 @@ async def lifespan(app: FastAPI):
     else:
         app.state.dependencies["kafka"] = False
 
+    start_job_task_dispatcher()
+
     try:
         minio_client.connect()
         app.state.dependencies["minio"] = True
@@ -123,11 +127,17 @@ async def lifespan(app: FastAPI):
     # Fail jobs stuck in running/pending (crashed workers, lost messages).
     start_job_watchdog()
 
+    # Push dependency outages to administrators instead of waiting for someone
+    # to poll /health.
+    start_infra_monitor()
+
     yield
 
     # Disconnect from all services
     logger.info("API shutting down...")
     stop_job_watchdog()
+    stop_job_task_dispatcher()
+    stop_infra_monitor()
     stop_job_updates_listener()
     if kafka_reconnector is not None:
         kafka_reconnector.cancel()
@@ -156,6 +166,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 app.add_middleware(RequestIDMiddleware)
 app.add_middleware(PrometheusMiddleware)

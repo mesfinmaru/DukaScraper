@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import smtplib
 from email.message import EmailMessage
+from pathlib import Path
 from urllib.parse import quote
 
 from app.common.config.settings import settings
@@ -119,13 +120,51 @@ async def send_security_code_email(email: str, code: str, purpose: str = "accoun
     purpose: 'signup' (account creation) or 'password_reset'.
     """
     if purpose == "password_reset":
+        logo_path = Path(__file__).resolve().parents[2] / "ui" / "public" / "duka_logo_email.png"
+        logo_bytes = logo_path.read_bytes() if logo_path.is_file() else None
+        inline_images = (
+            {"duka-logo": (logo_bytes, "image", "png")}
+            if logo_bytes is not None
+            else None
+        )
+        logo_markup = (
+            '<img src="cid:duka-logo" alt="DukaScraper" width="132" '
+            'style="display:block;width:132px;max-width:100%;height:auto;margin-top:8px;border:0;" />'
+            if logo_bytes is not None
+            else '<div style="margin-top:14px;font-size:21px;font-weight:700;">DukaScraper</div>'
+        )
         subject = "Your DukaScraper password reset code"
         body = (
-            f"A password reset was requested for your DukaScraper account.\n\n"
-            f"Your reset code is: {code}\n\n"
-            f"Enter it within {settings.PASSWORD_RESET_EXPIRE_MINUTES} minutes. "
+            f"Your DukaScraper password reset code is {code}.\n"
+            f"Enter it within {settings.PASSWORD_RESET_EXPIRE_MINUTES} minutes.\n\n"
+            "A password reset was requested for your account. "
             "If you did not request this, ignore this email."
         )
+        html_body = f"""<!doctype html>
+<html lang="en">
+    <body style="margin:0;background:#f1f5f3;padding:32px 12px;font-family:Arial,Helvetica,sans-serif;color:#17231d;">
+        <p style="max-width:560px;margin:0 auto 10px;padding:12px 16px;background:#e4f3e9;border:1px solid #c6e3d0;border-radius:8px;font-size:16px;color:#173d29;">Your reset code: <strong style="font-size:20px;letter-spacing:2px;">{code}</strong></p>
+        <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #dce7e0;border-radius:12px;overflow:hidden;">
+            <tr>
+                <td style="background:#0e3b2b;padding:14px 20px;color:#ffffff;">
+                    <div style="font-size:10px;font-weight:700;letter-spacing:2px;color:#a7e3c0;">ACCOUNT SECURITY</div>
+                      {logo_markup}
+                </td>
+            </tr>
+            <tr>
+                <td style="padding:30px 28px 24px;">
+                      <h1 style="margin:0 0 14px;font-size:25px;line-height:1.35;color:#14251c;">Reset your password</h1>
+                      <p style="margin:0 0 24px;font-size:16px;line-height:1.65;color:#40544a;">A password reset was requested for your DukaScraper account. Enter this one-time code to continue:</p>
+                    <table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;margin:0 0 20px;background:#f0f8f3;border:1px solid #d2e9da;border-radius:10px;">
+                        <tr><td align="center" style="padding:22px 12px;font-family:Consolas,'Courier New',monospace;font-size:42px;font-weight:800;letter-spacing:7px;white-space:nowrap;color:#12623d;">{code}</td></tr>
+                    </table>
+                      <p style="margin:0 0 20px;font-size:15px;line-height:1.65;color:#40544a;">This code expires in <strong>{settings.PASSWORD_RESET_EXPIRE_MINUTES} minutes</strong>. Select and copy the bold code above, or use your browser's suggested code if available.</p>
+                      <div style="border-top:1px solid #e5ece7;padding-top:18px;font-size:14px;line-height:1.65;color:#687970;">If you did not request a password reset, ignore this email. Your password will not change unless the code is used.</div>
+                </td>
+            </tr>
+        </table>
+    </body>
+</html>"""
     else:
         subject = "Your DukaScraper verification code"
         body = (
@@ -134,7 +173,12 @@ async def send_security_code_email(email: str, code: str, purpose: str = "accoun
             "The code expires in 10 minutes. If you did not request it, ignore this email."
         )
     try:
-        await asyncio.to_thread(_send_plain_email, email, subject, body)
+        if purpose == "password_reset":
+            await asyncio.to_thread(
+                _send_html_email, email, subject, body, html_body, inline_images
+            )
+        else:
+            await asyncio.to_thread(_send_plain_email, email, subject, body)
     except Exception:
         logger.exception("Security code email delivery failed")
         raise
@@ -218,7 +262,13 @@ async def send_alert_email(email: str, subject: str, body: str) -> None:
 
 # ── Internal helpers ──────────────────────────────────────────────────────
 
-def _send_html_email(email: str, subject: str, text_body: str, html_body: str) -> None:
+def _send_html_email(
+    email: str,
+    subject: str,
+    text_body: str,
+    html_body: str,
+    inline_images: dict[str, tuple[bytes, str, str]] | None = None,
+) -> None:
     if not all((
         settings.SMTP_HOST,
         settings.SMTP_USERNAME,
@@ -232,6 +282,16 @@ def _send_html_email(email: str, subject: str, text_body: str, html_body: str) -
     message["To"] = email
     message.set_content(text_body)
     message.add_alternative(html_body, subtype="html")
+    html_part = message.get_payload()[-1]
+    for content_id, (data, maintype, subtype) in (inline_images or {}).items():
+        html_part.add_related(
+            data,
+            maintype=maintype,
+            subtype=subtype,
+            cid=f"<{content_id}>",
+            filename="dukascraper-email-logo.png",
+            disposition="inline",
+        )
     with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=15) as smtp:
         if settings.SMTP_USE_TLS:
             smtp.starttls()

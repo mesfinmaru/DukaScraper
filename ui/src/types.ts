@@ -69,9 +69,9 @@ export interface TriggerJobResponse {
 export type DiscoveryNetwork = "surface" | "deep" | "dark" | "all"
 
 /**
- * Advisory hint for the kind of content a crawl is after. Advisory because the
- * worker still fetches whatever a URL actually returns; a page that redirects
- * to a PDF is captured either way.
+ * The kind of content a crawl is after. "all" follows and captures anything;
+ * a specific type restricts the crawl to links and payloads of that type
+ * (HTML pages are still traversed for matching links, but not stored).
  */
 export type CrawlDatatype = "all" | "html" | "pdf" | "document" | "audio"
 
@@ -194,6 +194,12 @@ export interface ChangePasswordResponse {
 
 export interface ForgotPasswordResponse {
   message: string
+  expires_in_seconds: number
+  resend_after_seconds: number
+}
+
+export interface VerifyResetCodeResponse {
+  message: string
 }
 
 export interface ResetPasswordResponse {
@@ -224,8 +230,14 @@ export interface JobDetail {
   site_name?: string
   url: string
   language: string
+  datatype?: CrawlDatatype
   status: JobStatus
   failure_reason: string | null
+  /** Why a non-failing terminal job (skipped) stored nothing. */
+  status_note?: string | null
+  active_tasks?: number
+  queued_tasks?: number
+  running_tasks?: number
   created_at: string | null
   completed_at: string | null
 }
@@ -269,6 +281,9 @@ export interface SearchDoc {
 export interface SearchApiResponse {
   query: string
   total: number
+  total_exact: boolean
+  offset: number
+  has_more: boolean
   results: SearchDoc[]
 }
 
@@ -292,8 +307,8 @@ export interface StorageObject {
 
 export interface BucketItemsResponse {
   bucket: string
-  /** Exact count only when this page reached the end; null while more remain. */
-  total: number | null
+  /** Exact number of objects matching the current filters and sort order. */
+  total: number
   limit: number
   offset: number
   has_more: boolean
@@ -363,9 +378,23 @@ export interface AlertRow {
   created_at: string | null
   read: boolean
   priority: "critical" | "high" | "system" | "low"
+  /** Professional incident-priority code (P1–P4, INC for system incidents). */
+  priority_code?: string
+  priority_label?: string
   alert_type: "threat" | "system"
   /** Whitespace-collapsed, length-capped summary for dense list rows. */
   short_summary: string
+  /**
+   * How many times this failure has fired. Always 1 for threat alerts, which
+   * are per-item and therefore already unique. Above 1 on a system alert means
+   * the same crash signature recurred, and the card has to say so rather than
+   * pretending the incident happened once.
+   */
+  occurrence_count: number
+  /** Most recent occurrence — the timestamp the feed should sort and age by. */
+  last_occurrence_at: string | null
+  /** Set once a dependency outage recovers; null while it is still open. */
+  resolved_at: string | null
 }
 
 export interface AlertsResponse {
@@ -376,10 +405,19 @@ export interface AlertsResponse {
   has_more: boolean
   unread_only: boolean
   alert_type: "all" | "threat" | "system"
+  /** Whether the caller may see the System tab at all. */
+  is_admin: boolean
 }
 
 export interface UnreadAlertsResponse {
+  /** Combined unread count across kinds. */
   unread: number
+  /** Unread threat alerts (severity 4/5 on the caller's own jobs). */
+  threat: number
+  /** Unread system incidents. Always 0 for a non-admin. */
+  system: number
+  /** Alias of `unread`, kept so the sidebar badge needs no arithmetic. */
+  total: number
 }
 
 /**
@@ -400,6 +438,8 @@ export interface ThreatRecentRow {
   url: string
   source_type: string
   category: string
+  /** Content topic label. Empty string when the row predates topic labelling. */
+  topic: string
   severity: number
   summary: string
   created_at: string
@@ -459,16 +499,46 @@ export interface EntityMentionsResponse {
 
 export interface SemanticSearchResult {
   item_id: string
+  job_id: string
+  title: string
   url: string
   language: string
   category: string
   summary: string
   score: number
+  full_content_url: string
+}
+
+export interface PrometheusAlertDetail {
+  name: string
+  state: string
+  severity: string
+  summary: string
+  description: string
+  labels: Record<string, string>
+  annotations: Record<string, string>
+  active_at: string | null
+  value: string | number | null
+}
+
+export interface PrometheusAlertsResponse {
+  available: boolean
+  total?: number
+  firing?: number
+  alerts: PrometheusAlertDetail[]
+  error?: string
 }
 
 export interface SemanticSearchResponse {
   query: string
   total: number
+  total_exact: boolean
+  offset: number
+  has_more: boolean
+  /** False when no stored article is related enough to the query — the UI
+   *  then shows "Didn't get that" instead of unrelated results. */
+  understood?: boolean
+  mode: "keyword" | "semantic"
   results: SemanticSearchResult[]
 }
 
@@ -504,8 +574,9 @@ export interface PerformanceResponse {
 
 export interface ServiceHealth {
   name: string
-  status: "healthy" | "unhealthy" | "disconnected"
+  status: "healthy" | "working" | "unhealthy" | "disconnected"
   url: string
+  active_tasks?: number
 }
 
 export interface MonitoringHealthResponse {
@@ -513,7 +584,20 @@ export interface MonitoringHealthResponse {
   healthy: number
   unhealthy: number
   services: ServiceHealth[]
+  workers: ServiceHealth[]
   checked_at: number
+}
+
+/**
+ * Outbound connectivity of the crawler host, from GET /api/v1/system/connectivity.
+ * ``online`` is what the UI acts on before starting a crawl.
+ */
+export interface ConnectivityResponse {
+  online: boolean
+  latency_ms: number | null
+  checked_target: string | null
+  checked_at: number
+  error: string | null
 }
 
 export interface MonitoringUrlsResponse {
@@ -561,6 +645,9 @@ export const INTELLIGENCE_CATEGORIES = [
   "cyber_threat",
   "physical_threat",
   "misinformation",
+  "phishing",
+  "fraud_scam",
+  "extremism_hate",
   "other",
 ] as const
 

@@ -49,12 +49,23 @@ class SearchRequest(BaseModel):
     """
 
     job_id: str = Field(..., description="Job identifier, e.g. 'JOB00000001'")
+    task_id: str | None = Field(default=None, description="Durable task carried through parsing")
+    task_id: str | None = Field(default=None, description="Durable PostgreSQL task identifier")
+    parent_task_id: str | None = Field(default=None, description="Durable task that discovered this seed")
     query: str = Field(..., description="Topic / search query to discover seed URLs for")
     network: str = Field(
         default="surface",
         description="Which engine list to query: 'surface', 'deep', or 'dark'",
     )
     language: str = Field(default="en", description="Language: 'en', 'am', or 'all'")
+    datatype: str = Field(
+        default="all",
+        description=(
+            "Content type the crawl wants: 'all', 'html', 'pdf', 'document', or "
+            "'audio'. Copied onto every emitted CrawlRequest so a topic-based "
+            "crawl honours the same restriction as a URL crawl."
+        ),
+    )
     max_results: int = Field(
         default=10, description="Maximum seed URLs to fan out as CrawlRequests"
     )
@@ -80,8 +91,19 @@ class CrawlRequest(BaseModel):
     """
 
     job_id: str = Field(..., description="Job identifier, e.g. 'JOB00000001'")
+    task_id: str | None = Field(default=None, description="Durable PostgreSQL task identifier")
+    parent_task_id: str | None = Field(default=None, description="Durable task that discovered this URL")
+    item_id: str | None = Field(default=None, description="Stable item identifier across task retries")
     url: str = Field(..., description="The URL to be crawled")
     language: str = Field(default="en", description="Language: 'en', 'am', or 'all'")
+    datatype: str = Field(
+        default="all",
+        description=(
+            "Content type the crawl wants: 'all', 'html', 'pdf', 'document', or "
+            "'audio'. Non-'all' values restrict which links are followed and "
+            "which payloads are captured as articles."
+        ),
+    )
     worker_type: str = Field(
         ..., description="Worker type: 'surface', 'deep', or 'dark' (assigned by rules engine)"
     )
@@ -136,6 +158,7 @@ class AudioTranscriptionRequest(BaseModel):
     """
 
     job_id: str = Field(..., description="Job identifier, e.g. 'JOB00000001'")
+    task_id: str | None = Field(default=None, description="Durable PostgreSQL task identifier")
     item_id: str = Field(..., description="Item id allocated by the crawl worker")
     url: str = Field(..., description="URL of the audio payload")
     language: str = Field(default="en", description="Language: 'en', 'am', or 'all'")
@@ -223,6 +246,37 @@ class CrawlResult(BaseModel):
     was_escalated: bool = Field(default=False, description="Was this escalated from another worker?")
     escalation_reason: str | None = Field(default=None, description="Reason for escalation")
 
+    # ========================================================================
+    # PAGE INTERACTION EXTRAS (additive; defaults keep the plain-HTML path)
+    # ========================================================================
+    # The crawler already knows things the parser cannot recover from ``html``
+    # alone: that a table lived inside a frame, that ten more pages of a
+    # listing were walked, that the page carried a search form, that AJAX
+    # content replaced the shell a plain fetch returned. Carrying that here
+    # means the parser merges instead of re-deriving (and losing) it.
+    structured_tables: list[dict] = Field(
+        default_factory=list,
+        description="Tables found by the crawler, including tables inside frames",
+    )
+    frames_scraped: int = Field(
+        default=0,
+        description="Number of iframe/nested-frame documents inlined into `html`",
+    )
+    pagination: dict = Field(
+        default_factory=dict,
+        description=(
+            "Pagination report: {kind, page_param, next_urls, pages: [{url, status_code, table_count}]}"
+        ),
+    )
+    search_forms: list[dict] = Field(
+        default_factory=list,
+        description="Search forms detected on the page, with the URL a GET form reduces to",
+    )
+    interaction: dict = Field(
+        default_factory=dict,
+        description="Interaction report: AJAX settle, dynamic expansion, challenge state",
+    )
+
 
 class ParsedItemData(BaseModel):
     """
@@ -255,6 +309,26 @@ class ParsedItemData(BaseModel):
     portal_structured_data: dict | None = Field(
         default=None,
         description="Structured data extracted from portal pages (grades, student info, etc.)",
+    )
+    structured_tables: list[dict] = Field(
+        default_factory=list,
+        description="HTML tables with consistent headers and data rows, for tabular export",
+    )
+    frames_scraped: int = Field(
+        default=0,
+        description="iframe/nested-frame documents whose content is in extracted_text",
+    )
+    pagination: dict = Field(
+        default_factory=dict,
+        description="Pagination report: how many extra listing pages were followed",
+    )
+    search_forms: list[dict] = Field(
+        default_factory=list,
+        description="Search forms detected on the page (field names, GET URL shape)",
+    )
+    interaction: dict = Field(
+        default_factory=dict,
+        description="Interaction report: AJAX settle, dynamic expansion, challenge state",
     )
     requested_language: str | None = Field(
         default=None,

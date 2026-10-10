@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react"
-import { Link, useParams } from "react-router-dom"
+import { Link, useNavigate, useParams } from "react-router-dom"
 import {
   Activity,
   ArrowLeft,
@@ -8,8 +8,10 @@ import {
   ChevronRight,
   CircleX,
   Clock3,
+  ExternalLink,
   FileText,
   Globe,
+  Info,
   Loader2,
   RefreshCw,
   ShieldAlert,
@@ -17,6 +19,7 @@ import {
   Zap,
 } from "lucide-react"
 import { api, ApiError, getJobStatusSocketUrl } from "../api"
+import { SelectFilter } from "../components/SelectFilter"
 import { useRealtimeSocket } from "../useRealtime"
 import type { ArticleItem, JobDetail as JobDetailType } from "../types"
 import {
@@ -36,7 +39,7 @@ import {
   StatusBadge,
 } from "../components/ui"
 
-const TERMINAL_STATUSES = new Set(["completed", "failed", "skipped"])
+const TERMINAL_STATUSES = new Set(["completed", "failed", "skipped", "needs_review"])
 
 interface StageEvent {
   stage: string
@@ -57,6 +60,7 @@ interface SiteProgress {
   finishedTs?: string
   /** Timestamp of the most recent stage event for this site. */
   lastTs?: string
+  resultDetail?: string | null
 }
 
 function hostnameOf(url: string): string {
@@ -77,6 +81,7 @@ interface LogLine {
 const STAGE_ORDER = [
   "queued",
   "fetching",
+  "interaction",
   "challenge_detected",
   "challenge",
   "camoufox_fallback",
@@ -90,6 +95,9 @@ const STAGE_ORDER = [
 const STAGE_LABELS: Record<string, string> = {
   queued: "Queued",
   fetching: "Fetching page",
+  // Frames, tables, search forms and pagination. Shown right after the fetch
+  // because that is where in the pipeline it happens.
+  interaction: "Frames, tables & pagination",
   challenge_detected: "Challenge detected",
   challenge: "Challenge",
   camoufox_fallback: "Stealth browser",
@@ -116,6 +124,16 @@ function parseDiscoveryUrl(url: string): { network: string; query: string } | nu
 
 function stageLabel(stage: string): string {
   return STAGE_LABELS[stage] ?? stage.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
+}
+
+function datatypeLabel(datatype: string | undefined): string {
+  switch (datatype) {
+    case "html": return "Web pages"
+    case "pdf": return "PDF"
+    case "document": return "Documents"
+    case "audio": return "Audio"
+    default: return "All types"
+  }
 }
 
 // ── Overall job lifecycle ────────────────────────────────────────────────────
@@ -156,6 +174,10 @@ function OverallProgressCard({
   const phase = deriveLifecycle(job, stages)
   const phaseIdx = PHASE_ORDER.indexOf(phase)
   const failed = job.status === "failed"
+  const needsReview = job.status === "needs_review"
+  // Skipped is terminal like completed, but nothing was stored: neither the
+  // red failure styling nor the spinner (which reads as "still working") fits.
+  const skipped = job.status === "skipped"
 
   /**
    * Steps up to and including the current one. Later phases are not rendered
@@ -181,6 +203,7 @@ function OverallProgressCard({
   // Current activity label
   const activityLabel = (() => {
     if (failed) return "Job failed"
+    if (needsReview) return "Needs review — check which sites failed"
     if (job.status === "completed") return "All done — content extracted"
     if (job.status === "skipped") return "Skipped"
     if (stages["camoufox_fallback"]) {
@@ -195,6 +218,15 @@ function OverallProgressCard({
     if (stages["login"]?.state === "active") return "Logging in…"
     if (stages["signup"]?.state === "active") return "Signing up…"
     if (stages["verification"]?.state === "active") return "Verifying email…"
+    if (stages["queued"]?.state === "active") {
+      return stages["queued"].detail ?? "Task safely queued — waiting for a worker…"
+    }
+    if ((job.queued_tasks ?? 0) > 0) {
+      return `${job.queued_tasks} task${job.queued_tasks === 1 ? " is" : "s are"} queued — will resume automatically`
+    }
+    if ((job.running_tasks ?? 0) > 0) {
+      return `Worker processing ${job.running_tasks} task${job.running_tasks === 1 ? "" : "s"} — waiting for progress`
+    }
     return "Job queued — waiting for worker…"
   })()
 
@@ -289,13 +321,21 @@ function OverallProgressCard({
             ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
             : job.status === "completed"
               ? "border-emerald-500/30 bg-emerald-500/8 text-emerald-300"
-              : "border-indigo-500/20 bg-indigo-500/8 text-indigo-200",
+              : skipped
+                ? "border-slate-600/50 bg-slate-500/8 text-slate-300"
+                : needsReview
+                  ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                  : "border-indigo-500/20 bg-indigo-500/8 text-indigo-200",
         )}
       >
         {failed ? (
           <CircleX className="h-3.5 w-3.5 shrink-0 text-rose-400" />
         ) : job.status === "completed" ? (
           <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+        ) : skipped ? (
+          <Info className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+        ) : needsReview ? (
+          <Info className="h-3.5 w-3.5 shrink-0 text-amber-400" />
         ) : (
           <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-400" />
         )}
@@ -308,11 +348,25 @@ function OverallProgressCard({
           <Msg tone="error">
             <span>
               <span className="block text-[11px] font-semibold tracking-wider uppercase opacity-80">
-                Why it failed
+                {needsReview ? "Review failed sites" : "Why it failed"}
               </span>
               {friendlyNavError(job.failure_reason)}
             </span>
           </Msg>
+        </div>
+      )}
+
+      {/* Result note — why a job that did not fail stored nothing. Amber
+          would read as a warning and red as a failure; this is neither. */}
+      {!job.failure_reason && job.status_note && (
+        <div className="mt-3 flex items-start gap-2 rounded-lg border border-slate-700/60 bg-slate-800/30 px-3 py-2 text-xs text-slate-300">
+          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden />
+          <span>
+            <span className="block text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
+              Why nothing was stored
+            </span>
+            {job.status_note}
+          </span>
         </div>
       )}
     </div>
@@ -383,18 +437,18 @@ function SiteEventFeed({
   jobTerminal,
 }: {
   site: SiteProgress
-  resolve: (ev: StageEvent) => StageEvent
+  resolve: (site: SiteProgress, ev: StageEvent) => StageEvent
   jobTerminal: boolean
 }) {
   const present = STAGE_ORDER.filter((s) => site.stages[s])
   if (present.length === 0) {
-    return <p className="text-xs text-slate-600">No stage activity recorded yet.</p>
+    return <p className="text-xs text-slate-600">No activity yet.</p>
   }
 
   return (
     <div className="space-y-1.5">
       {present.map((s) => {
-        const ev = resolve(site.stages[s])
+        const ev = resolve(site, site.stages[s])
         const dotStyle = cn(
           "flex h-5 w-5 shrink-0 items-center justify-center rounded-full border transition-all duration-300",
           ev.state === "passed"
@@ -462,10 +516,15 @@ function SitesPanel({
   sites,
   jobTerminal,
   jobFailed,
+  onRecrawlFailed,
+  recrawlBusy,
 }: {
   sites: Record<string, SiteProgress>
   jobTerminal: boolean
   jobFailed: boolean
+  /** Recrawl the failed sites as fresh jobs. */
+  onRecrawlFailed: (urls: string[]) => void
+  recrawlBusy: boolean
 }) {
   const [expanded, setExpanded] = useState<string | null>(null)
   const list = Object.values(sites).sort((a, b) => {
@@ -497,8 +556,10 @@ function SitesPanel({
     return jobFailed ? "failed" : "passed"
   }
 
-  const resolve = (ev: StageEvent): StageEvent => {
-    if (ev.state !== "active" || !jobTerminal) return ev
+  const resolve = (site: SiteProgress, ev: StageEvent): StageEvent => {
+    if (ev.state !== "active") return ev
+    if (site.state !== "active") return { ...ev, state: site.state }
+    if (!jobTerminal) return ev
     return { ...ev, state: jobFailed ? "failed" : "passed" }
   }
 
@@ -524,16 +585,28 @@ function SitesPanel({
   }
 
   const done = list.filter((s) => displayState(s) === "passed").length
-  const failedCount = list.filter((s) => displayState(s) === "failed" && !stalled(s)).length
+  // Exactly the sites the "failed" counter stands for, so the retry control
+  // below it requeues what the number claims and nothing else.
+  const failedSites = list.filter((s) => displayState(s) === "failed" && !stalled(s))
+  const failedCount = failedSites.length
   const stalledCount = list.filter((s) => stalled(s)).length
   const activeCount = list.filter((s) => displayState(s) === "active").length
 
   // Latest stage label for a site
   const latestStageOf = (site: SiteProgress): string => {
+    const state = displayState(site)
+    if (state === "passed") return "Completed"
+    if (state === "failed") {
+      const failedStage = [...STAGE_ORDER].reverse().map((key) => site.stages[key]).find(
+        (event) => event?.state === "failed" && event.detail,
+      )
+      const detail = site.resultDetail ?? failedStage?.detail
+      return detail ? `Failed — ${friendlyNavError(detail)}` : "Failed"
+    }
     const present = STAGE_ORDER.filter((s) => site.stages[s])
     if (present.length === 0) return ""
     const last = present[present.length - 1]
-    const ev = resolve(site.stages[last])
+    const ev = resolve(site, site.stages[last])
     return stageLabel(last) + (ev.detail ? ` — ${ev.detail}` : "")
   }
 
@@ -563,6 +636,20 @@ function SitesPanel({
             <span className="flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-rose-400">
               <CircleX className="h-2.5 w-2.5" />
               {failedCount} failed
+              <button
+                type="button"
+                onClick={() => onRecrawlFailed(failedSites.map((s) => s.url))}
+                disabled={recrawlBusy}
+                title={`Retry ${failedCount} failed site${failedCount === 1 ? "" : "s"} within this job`}
+                aria-label={`Retry ${failedCount} failed site${failedCount === 1 ? "" : "s"} within this job`}
+                className="ml-0.5 inline-flex cursor-pointer items-center rounded p-0.5 transition hover:bg-rose-500/20 hover:text-rose-200 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {recrawlBusy ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3 w-3" />
+                )}
+              </button>
             </span>
           )}
           {stalledCount > 0 && (
@@ -674,7 +761,11 @@ function SitesPanel({
               {/* Expanded event feed */}
               {isOpen && (
                 <div className="border-t border-slate-800/40 bg-slate-950/50 px-5 py-4">
-                  <SiteEventFeed site={site} resolve={resolve} jobTerminal={jobTerminal} />
+                        <SiteEventFeed
+                          site={site}
+                          resolve={resolve}
+                          jobTerminal={jobTerminal}
+                        />
                   {visibleState === "failed" && (
                     <div className="mt-3">
                       <Msg tone="error">
@@ -705,10 +796,13 @@ interface ItemSample {
 
 function ItemRow({
   item,
+  jobId,
   expanded,
   onToggle,
 }: {
   item: ArticleItem
+  /** Owner job, used to link to the item's parsed-content page. */
+  jobId: string
   expanded: boolean
   onToggle: () => void
 }) {
@@ -777,7 +871,7 @@ function ItemRow({
           {formatNumber(item.character_count)}
         </td>
         <td data-label="Flags" className="px-5 py-3">
-          <div className="flex gap-1.5">
+          <div className="flex flex-nowrap gap-1.5 whitespace-nowrap">
             {item.is_exported && (
               <span className="rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600">
                 Exported
@@ -793,11 +887,22 @@ function ItemRow({
         <td data-label="Parsed" className="px-5 py-3 text-xs whitespace-nowrap text-slate-500">
           {relativeTime(item.parsed_at)}
         </td>
+        <td data-label="Actions" className="px-5 py-3 text-right">
+          <Link
+            to={`/jobs/${encodeURIComponent(jobId)}/articles?itemId=${encodeURIComponent(item.item_id)}`}
+            onClick={(e) => e.stopPropagation()}
+            title="Open this item's parsed page"
+            aria-label={`Open parsed page for ${item.item_id}`}
+            className="inline-flex rounded-md p-1 text-slate-500 transition hover:bg-slate-800 hover:text-sky-400"
+          >
+            <ExternalLink className="h-4 w-4" />
+          </Link>
+        </td>
       </tr>
       {expanded && (
         <tr className="border-t border-slate-800/40 bg-slate-950/60">
           <td />
-          <td colSpan={7} className="px-5 py-4">
+          <td colSpan={8} className="px-5 py-4">
             {/* Sample of what was actually extracted. The source URL, publish
                 date and parsed-at are deliberately not repeated here: the URL is
                 already the row's title link, and the dates describe the crawl
@@ -814,7 +919,7 @@ function ItemRow({
                 <>
                   {/* Pre-wrap rather than truncate: the point is to read what
                       was captured, and collapsing it would defeat that. */}
-                  <pre className="max-h-72 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs leading-relaxed whitespace-pre-wrap text-slate-300">
+                  <pre className="max-h-72 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs leading-relaxed break-words whitespace-pre-wrap text-slate-300">
                     {sample.text}
                     {sample.truncated && (
                       <span className="text-slate-500">{" ..."}</span>
@@ -844,8 +949,91 @@ function ItemRow({
   )
 }
 
+// ── Auto-dismissing action notice ──────────────────────────────────────────────
+
+/**
+ * A one-line notice that clears itself after a short deadline. Used for
+ * transient confirmations such as "Started 1 crawl for the failed site" so the
+ * page does not accumulate a stack of old confirmations as the operator retries
+ * several times.
+ *
+ * On the last 5 seconds the count-down badge is shown inline; the whole row is
+ * still clickable/tappable to dismiss early, and it is replaced (not updated) on
+ * each new notice so a stale deadline never lingers.
+ */
+function AutoDismissingNotice({
+  notice,
+  onDismiss,
+}: {
+  notice: { tone: "success" | "error"; text: string; expiresAt: number }
+  onDismiss: () => void
+}) {
+  // Reset the countdown whenever the parent swaps to a new notice, so a
+  // replaced notice never keeps the old deadline.
+  const [secondsLeft, setSecondsLeft] = useState<number>(() => {
+    const remaining = Math.max(1, Math.ceil((notice.expiresAt - Date.now()) / 1000))
+    return remaining
+  })
+  useEffect(() => {
+    setSecondsLeft(Math.max(1, Math.ceil((notice.expiresAt - Date.now()) / 1000)))
+  }, [notice.expiresAt])
+
+  // Tick down the visible count-down once a second; when it hits zero, dismiss.
+  useEffect(() => {
+    if (secondsLeft <= 0) return
+    const t = window.setInterval(() => {
+      setSecondsLeft((prev) => {
+        const next = prev - 1
+        if (next <= 0) {
+          window.clearInterval(t)
+          onDismiss()
+        }
+        return next
+      })
+    }, 1000)
+    return () => window.clearInterval(t)
+  }, [secondsLeft, onDismiss])
+
+  const isUrgent = secondsLeft <= 5
+  return (
+    <div
+      role="status"
+      tabIndex={0}
+      onClick={onDismiss}
+      className={cn(
+        "msg msg-" + notice.tone + " cursor-default overflow-hidden transition-opacity",
+        isUrgent ? "animate-pulse" : "",
+      )}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="flex-1 text-sm font-medium">{notice.text}</span>
+        {/* The count-down used to be a dim emerald/rose chip on a dark card,
+            which is exactly what could not be read at a glance. Plain text in
+            the notice's own colour inherits the theme's tuned contrast in both
+            the dark and the light palette. */}
+        <span
+          aria-live="off"
+          title={`Dismisses itself in ${Math.max(0, secondsLeft)}s`}
+          className="shrink-0 text-[11px] font-semibold opacity-80"
+        >
+          {secondsLeft > 0 ? `closes in ${secondsLeft}s` : "closing"}
+        </span>
+        <button
+          type="button"
+          onClick={onDismiss}
+          aria-label="Dismiss this notice"
+          className="shrink-0 rounded p-0.5 text-current transition hover:bg-black/20"
+        >
+          &times;
+        </button>
+      </div>
+    </div>
+  )
+}
+
 export default function JobDetail() {
   const { jobId = "" } = useParams()
+  const navigate = useNavigate()
   const [job, setJob] = useState<JobDetailType | null>(null)
   const [jobError, setJobError] = useState<string | null>(null)
   const [items, setItems] = useState<ArticleItem[] | null>(null)
@@ -854,7 +1042,25 @@ export default function JobDetail() {
   const [stages, setStages] = useState<Record<string, StageEvent>>({})
   const [sites, setSites] = useState<Record<string, SiteProgress>>({})
   const [logLines, setLogLines] = useState<LogLine[]>([])
+  const [recrawlBusy, setRecrawlBusy] = useState(false)
+  const [recrawlNotice, setRecrawlNotice] = useState<
+    { tone: "success" | "error"; text: string; expiresAt: number } | null
+  >(null)
+  /** Click-to-open language dropdown over the parsed-items table. */
+  const [itemLangFilter, setItemLangFilter] = useState<string>("all")
   const logBoxRef = useRef<HTMLDivElement | null>(null)
+
+  // Clear the notice once its auto-dismiss deadline passes.
+  useEffect(() => {
+    if (!recrawlNotice) return
+    const remaining = recrawlNotice.expiresAt - Date.now()
+    if (remaining <= 0) {
+      setRecrawlNotice(null)
+      return
+    }
+    const t = window.setTimeout(() => setRecrawlNotice(null), remaining)
+    return () => window.clearTimeout(t)
+  }, [recrawlNotice?.expiresAt])
 
   const load = useCallback(async () => {
     try {
@@ -872,7 +1078,7 @@ export default function JobDetail() {
 
     try {
       const res = await api.getJobArticles(jobId)
-      setItems(res.items)
+      setItems(Array.isArray(res.items) ? res.items : [])
       setItemsError(null)
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) {
@@ -897,9 +1103,101 @@ export default function JobDetail() {
     }, 750)
   }, [load])
 
+  /**
+   * Re-crawl only the sites that failed, INSIDE this same job. The backend
+   * re-publishes each URL as a CrawlRequest carrying this job's id, so the
+   * sites re-appear in this job's site-progress feed instead of spawning a
+   * separate job per URL. The local site rows are reset immediately (stages
+   * cleared, state back to "active"), which is what drives the "failed"
+   * counter back to 0 — new failures then count from zero again. Live
+   * ``site_started``/stage events from the workers take over from there.
+   */
+  const recrawlFailedSites = useCallback(
+    async (urls: string[]) => {
+      if (urls.length === 0 || !jobId) return
+      setRecrawlBusy(true)
+      setRecrawlNotice(null)
+      try {
+        let resubmitted = 0
+        try {
+          const res = await api.resubmitJobSites(jobId, urls)
+          resubmitted = res.resubmitted
+        } catch (error) {
+          if (!(error instanceof ApiError) || error.status !== 404 || !job) throw error
+          const batch = await api.triggerBatch({
+            urls,
+            user_id: job.user_id,
+            language: job.language || "am",
+            max_depth: 5,
+            allow_login: false,
+            allow_signup: false,
+            allow_email_verification: false,
+          })
+          const newJobIds = batch.jobs
+            .map((item) => item.job_id)
+            .filter((newJobId): newJobId is string => Boolean(newJobId))
+          resubmitted = newJobIds.length
+          if (resubmitted === 0) throw new Error("Could not start new crawls for the failed sites.")
+          navigate(newJobIds.length === 1 ? `/jobs/${newJobIds[0]}` : "/jobs")
+          setRecrawlNotice({
+            tone: "success",
+            text: `Started ${resubmitted} new crawl${resubmitted === 1 ? "" : "s"} for the failed site${resubmitted === 1 ? "" : "s"}.`,
+            expiresAt: Date.now() + 5000,
+          })
+          return
+        }
+        const now = new Date().toISOString()
+        setSites((prev) => {
+          const next = { ...prev }
+          for (const url of urls) {
+            const site = next[url]
+            if (!site) continue
+            next[url] = {
+              ...site,
+              stages: {},
+              state: "active",
+              startedTs: now,
+              finishedTs: undefined,
+              lastTs: now,
+            }
+          }
+          return next
+        })
+        setRecrawlNotice({
+          tone: "success",
+          text: `Started ${resubmitted} crawl${resubmitted === 1 ? "" : "s"} for the failed site${resubmitted === 1 ? "" : "s"}.`,
+          expiresAt: Date.now() + 5000,
+        })
+      } catch (e) {
+        setRecrawlNotice({
+          tone: "error",
+          text: e instanceof Error ? e.message : "Could not resubmit the failed sites.",
+          expiresAt: Date.now() + 8000,
+        })
+      } finally {
+        setRecrawlBusy(false)
+        scheduleRefresh()
+      }
+    },
+    [job, jobId, navigate, scheduleRefresh],
+  )
+
   useEffect(() => {
     void load()
   }, [load])
+
+  // Languages present in this job's parsed items, for the dropdown filter.
+  const itemLanguages = React.useMemo(() => {
+    if (!items || items.length === 0) return []
+    const unique = Array.from(new Set(items.map((i) => i.language).filter(Boolean))).sort()
+    return unique.length > 1 ? ["all", ...unique] : []
+  }, [items])
+
+  const visibleItems = React.useMemo(() => {
+    if (!items) return []
+    if (itemLangFilter === "all") return items
+    return items.filter((i) => i.language === itemLangFilter)
+  }, [items, itemLangFilter])
 
   // WebSocket push events are best-effort (Redis pub/sub); if they never
   // arrive the page would sit on "queued/running" forever. Poll while the
@@ -964,6 +1262,7 @@ export default function JobDetail() {
                 state: ev.state === "failed" ? "failed" : "passed",
                 finishedTs: ev.ts,
                 lastTs: ev.ts,
+                resultDetail: ev.detail,
               },
             }
           })
@@ -1129,7 +1428,9 @@ export default function JobDetail() {
               )}
             </InfoRow>
             <div className="grid grid-cols-2 gap-4">
-              <InfoRow label="Language">{languageLabel(job.language)}</InfoRow>
+              <InfoRow label="Language/Type">
+                {languageLabel(job.language)} / {datatypeLabel(job.datatype)}
+              </InfoRow>
               <InfoRow label="Created">{formatDateTime(job.created_at)}</InfoRow>
               <InfoRow label="Completed">{formatDateTime(job.completed_at)}</InfoRow>
               {/* Duration sits next to Completed: the two answer "when did it
@@ -1142,12 +1443,22 @@ export default function JobDetail() {
         </div>
       </div>
 
+      {recrawlNotice && (
+        <AutoDismissingNotice
+          key={recrawlNotice.expiresAt}
+          notice={recrawlNotice}
+          onDismiss={() => setRecrawlNotice(null)}
+        />
+      )}
+
       {(Object.keys(sites).length > 0 ||
         (!TERMINAL_STATUSES.has(job.status) && job.status !== "needs_review")) && (
         <SitesPanel
           sites={sites}
           jobTerminal={TERMINAL_STATUSES.has(job.status)}
           jobFailed={job.status === "failed"}
+          onRecrawlFailed={(urls) => void recrawlFailedSites(urls)}
+          recrawlBusy={recrawlBusy}
         />
       )}
 
@@ -1203,7 +1514,7 @@ export default function JobDetail() {
       </div>
 
       <div className="card overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
           <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-200">
             <FileText className="h-4 w-4 text-sky-400" />
             Parsed items{" "}
@@ -1211,9 +1522,25 @@ export default function JobDetail() {
               {items ? `(${items.length})` : ""}
             </span>
           </h2>
-          {items && items.length > 0 && (
-            <span className="text-xs text-slate-500">Click a row for metadata</span>
-          )}
+          <div className="flex items-center gap-3">
+            {itemLanguages.length > 1 && (
+              <SelectFilter
+                label="Language"
+                value={itemLangFilter}
+                onChange={setItemLangFilter}
+                className="w-40"
+                allLabel="All languages"
+                options={itemLanguages.map((lang) => ({
+                  value: lang,
+                  label: lang === "all" ? "All languages" : languageLabel(lang),
+                  count: lang === "all" ? items?.length : items?.filter((i) => i.language === lang).length,
+                }))}
+              />
+            )}
+            {items && items.length > 0 && (
+              <span className="text-xs text-slate-500">Click a row for metadata</span>
+            )}
+          </div>
         </div>
 
         {itemsError && (
@@ -1228,19 +1555,30 @@ export default function JobDetail() {
           <EmptyState
             title={
               TERMINAL_STATUSES.has(job.status)
-                ? "No parsed items were produced by this job"
+                ? "No parsed items"
                 : "No parsed items yet"
             }
             hint={
               TERMINAL_STATUSES.has(job.status)
                 ? undefined
-                : "Raw HTML is stored in MinIO first; the parser worker will publish results here shortly."
+                : "Parsing pending."
             }
             icon={<FileText className="h-8 w-8" />}
           />
         ) : (
           <div className="table-scroll border-t border-slate-800/70">
-            <table className="w-full min-w-[820px]">
+            <table className="w-full min-w-[1122px] table-fixed">
+              <colgroup>
+                <col className="w-16" />
+                <col className="w-32" />
+                <col className="w-[300px]" />
+                <col className="w-[88px]" />
+                <col className="w-20" />
+                <col className="w-20" />
+                <col className="w-[200px]" />
+                <col className="w-[110px]" />
+                <col className="w-[72px]" />
+              </colgroup>
               <thead className="bg-slate-900/40">
                 <tr>
                   {[
@@ -1252,10 +1590,11 @@ export default function JobDetail() {
                     "Chars",
                     "Flags",
                     "Parsed",
+                    "",
                   ].map((h, i) => (
                     <th
                       key={i}
-                      className="px-5 py-3 text-left text-xs font-semibold tracking-wider text-slate-500 uppercase"
+                      className="whitespace-nowrap px-5 py-3 text-left text-xs font-semibold tracking-wider text-slate-500 uppercase"
                     >
                       {h}
                     </th>
@@ -1263,10 +1602,11 @@ export default function JobDetail() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
-                {items.map((item) => (
+                {visibleItems.map((item) => (
                   <ItemRow
                     key={item.item_id}
                     item={item}
+                    jobId={jobId}
                     expanded={expandedId === item.item_id}
                     onToggle={() =>
                       setExpandedId((cur) => (cur === item.item_id ? null : item.item_id))

@@ -33,6 +33,11 @@ scrape_configs:
 
   # --- Prometheus self-monitoring ---
   - job_name: prometheus
+    # Prometheus is served under its own --web.external-url route prefix, so
+    # its metrics endpoint is /prometheus/metrics. Scraping the bare
+    # /metrics 404s, which left up{job="prometheus"} stuck at 0 - a
+    # permanently red target in the Targets view.
+    metrics_path: /prometheus/metrics
     static_configs:
       - targets:
           - localhost:9090

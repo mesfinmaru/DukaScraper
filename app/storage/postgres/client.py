@@ -59,6 +59,38 @@ logger = logging.getLogger("dukascraper")
 #: against each other rather than each taking a different lock.
 _SCHEMA_MIGRATION_LOCK_KEY = 0x64756B61  # "duka"
 
+#: One row per crawled site, once per site. The synthetic rows the settlement
+#: writes itself (task_failed / all_sites_failed / some_sites_failed /
+#: datatype_no_match) describe the *job*, not a site, and must never be read
+#: back as if a site had succeeded or failed.
+_SITE_OUTCOME_SQL = """SELECT 1 FROM crawl_log
+        WHERE crawl_log.job_id = jobs.job_id
+          AND crawl_log.status IN ('completed', 'failed', 'skipped')
+          AND crawl_log.event_type NOT IN ('task_failed', 'all_sites_failed',
+                                           'some_sites_failed', 'datatype_no_match')"""
+
+#: How a job's terminal status is decided from its sites, shared by both
+#: settle paths (a failed message and a clean one) so they cannot disagree:
+#:
+#:   * some sites failed and some did not -> ``needs_review``. A crawl where a
+#:     handful of links are broken while the rest are deliberately skipped is
+#:     not a job-wide failure, and it is not a clean pass either.
+#:   * something was captured -> ``completed``.
+#:   * nothing failed and every site was skipped on purpose (datatype, robots,
+#:     language) -> ``skipped``: nothing of what was asked for exists here.
+#:   * nothing else -> ``failed``.
+_SETTLE_STATUS_CASE = f"""CASE
+    WHEN EXISTS ({_SITE_OUTCOME_SQL} AND crawl_log.status = 'failed')
+     AND EXISTS ({_SITE_OUTCOME_SQL} AND crawl_log.status IN ('completed', 'skipped'))
+    THEN 'needs_review'
+    WHEN EXISTS ({_SITE_OUTCOME_SQL} AND crawl_log.status = 'completed')
+    THEN 'completed'
+    WHEN EXISTS ({_SITE_OUTCOME_SQL} AND crawl_log.status = 'skipped')
+     AND NOT EXISTS ({_SITE_OUTCOME_SQL} AND crawl_log.status = 'failed')
+    THEN 'skipped'
+    ELSE 'failed'
+END"""
+
 
 # Note: previous code normalized incoming user IDs to match an 8-char
 # schema. This normalization was removed to allow using DB-generated
@@ -510,7 +542,12 @@ class PostgreSQLClient:
                 uuid4(), user_id, token_hash, expires_minutes,
             )
 
-    async def consume_password_reset_token(self, token_hash: str, password_hash: str) -> str | None:
+    async def consume_password_reset_token(
+        self,
+        token_hash: str,
+        password_hash: str,
+        expected_email: str | None = None,
+    ) -> str | None:
         """Use a valid one-time token and update the password atomically."""
         if not self.system_pool:
             raise RuntimeError("Database not connected")
@@ -520,8 +557,9 @@ class PostgreSQLClient:
                     "SELECT t.token_id, t.user_id, u.email FROM verification_tokens t "
                     "JOIN users u ON u.user_id = t.user_id "
                     "WHERE t.token_hash = $1 AND t.token_type = 'password_reset' "
+                    "AND ($2::TEXT IS NULL OR LOWER(u.email) = LOWER($2)) "
                     "AND t.used_at IS NULL AND t.expires_at > NOW() FOR UPDATE",
-                    token_hash,
+                    token_hash, expected_email,
                 )
                 if not token:
                     return None
@@ -624,6 +662,7 @@ class PostgreSQLClient:
         url: str,
         language: str = "am",
         assignment_reason: str | None = None,
+        datatype: str = "all",
     ):
         """Create a new job row without storing worker_type at the job level.
 
@@ -636,13 +675,15 @@ class PostgreSQLClient:
             raise RuntimeError("Database not connected")
         async with self.system_pool.acquire() as conn:
             row = await conn.fetchrow(
-                """INSERT INTO jobs (user_id, url, language, status, assignment_reason)
-                   VALUES ($1, $2, $3, 'pending', $4)
-                   RETURNING job_id, user_id, url, language, status, created_at, assignment_reason""",
+                     """INSERT INTO jobs (user_id, url, language, status, assignment_reason, datatype)
+                         VALUES ($1, $2, $3, 'pending', $4, $5)
+                         RETURNING job_id, user_id, url, language, status, created_at,
+                                      assignment_reason, datatype""",
                 user_id,
                 url,
                 language,
                 assignment_reason,
+                     datatype,
             )
         await self._publish_job_event(
             event="job_created",
@@ -654,12 +695,86 @@ class PostgreSQLClient:
         )
         return row
 
+    async def create_job_with_task(
+        self,
+        *,
+        user_id: str,
+        url: str,
+        language: str,
+        assignment_reason: str | None,
+        datatype: str,
+        topic: str,
+        worker_type: str,
+        task_payload: dict,
+    ) -> tuple[dict, str]:
+        """Atomically create a job and its first durable task/outbox row."""
+        if not self.system_pool:
+            raise RuntimeError("Database not connected")
+        import json as _json
+
+        task_id = str(uuid4())
+        async with self.system_pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """INSERT INTO jobs
+                           (user_id, url, language, status, assignment_reason, datatype, active_tasks)
+                       VALUES ($1, $2, $3, 'pending', $4, $5, 1)
+                       RETURNING job_id, user_id, url, language, status, created_at,
+                                 assignment_reason, datatype""",
+                    user_id,
+                    url,
+                    language,
+                    assignment_reason,
+                    datatype,
+                )
+                payload = dict(task_payload)
+                payload["job_id"] = row["job_id"]
+                payload["task_id"] = task_id
+                await conn.execute(
+                    """INSERT INTO job_tasks
+                           (task_id, job_id, topic, worker_type, payload)
+                       VALUES ($1::uuid, $2, $3, $4, $5::jsonb)""",
+                    task_id,
+                    row["job_id"],
+                    topic,
+                    worker_type,
+                    _json.dumps(payload, ensure_ascii=False),
+                )
+        await self._publish_job_event(
+            event="job_created",
+            job_id=row["job_id"],
+            status=row["status"],
+            user_id=row["user_id"],
+            url=row["url"],
+            created_at=row["created_at"].isoformat() if row["created_at"] else None,
+        )
+        return dict(row), task_id
+
     async def get_job(self, job_id: str):
         """Get job from duka_system.jobs by job_id (e.g. 'JOB00000001')"""
         if not self.system_pool:
             raise RuntimeError("Database not connected")
         async with self.system_pool.acquire() as conn:
             return await conn.fetchrow("SELECT * FROM jobs WHERE job_id = $1", job_id)
+
+    async def get_job_task_summary(self, job_id: str) -> dict[str, int]:
+        """Counts for durable task states, used to reconcile the UI after restart."""
+        if not self.system_pool:
+            await self.connect()
+        async with self.system_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT
+                       COUNT(*) FILTER (WHERE state IN ('pending', 'queued')) AS queued,
+                       COUNT(*) FILTER (WHERE state = 'running') AS running,
+                       COUNT(*) FILTER (WHERE state = 'completed') AS completed,
+                       COUNT(*) FILTER (WHERE state = 'failed') AS failed
+                     FROM job_tasks WHERE job_id = $1""",
+                job_id,
+            )
+        return {
+            key: int(row[key] or 0)
+            for key in ("queued", "running", "completed", "failed")
+        }
 
     async def get_jobs_by_user(self, user_id: str):
         """Get all jobs for a user, most recent first"""
@@ -808,6 +923,74 @@ class PostgreSQLClient:
             )
             return current or ""
 
+    async def cancel_job(self, job_id: str) -> str:
+        """Cancel a job and delete all of its row-level data from the system.
+
+        This is intentionally idempotent: deleting a missing job still succeeds and
+        clears any dangling task/log history so stale UI state cannot keep a
+        cancelled job visible. When the row still exists, the owner is checked by
+        the API layer before calling here.
+        """
+        if not self.system_pool:
+            await self.connect()
+        deleted = job_id
+        try:
+            from redis.asyncio import Redis
+
+            client = Redis.from_url(settings.REDIS_URL, decode_responses=True)
+            try:
+                await client.delete(
+                    f"duka:job_logs:{job_id}",
+                    f"duka:job_stages:{job_id}",
+                )
+            finally:
+                await client.aclose()
+        except Exception:
+            pass
+
+        async with self.system_pool.acquire() as conn:
+            async with conn.transaction():
+                try:
+                    rows = await conn.fetch(
+                        "SELECT raw_html_path, parsed_json_path FROM parsed_items WHERE job_id = $1",
+                        job_id,
+                    )
+                    for row in rows or []:
+                        for key in ("raw_html_path", "parsed_json_path"):
+                            path = row.get(key)
+                            if not path or not path.startswith("s3://"):
+                                continue
+                            try:
+                                bucket, obj = path[len("s3://") :].split("/", 1)
+                                client = __import__("minio").Minio(
+                                    settings.MINIO_ENDPOINT,
+                                    access_key=settings.MINIO_ROOT_USER,
+                                    secret_key=settings.MINIO_ROOT_PASSWORD,
+                                    secure=settings.MINIO_SECURE,
+                                )
+                                client.remove_object(bucket, obj)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+
+                await conn.execute("DELETE FROM exports WHERE job_id = $1", job_id)
+                await conn.execute("DELETE FROM discovered_external_links WHERE job_id = $1", job_id)
+                await conn.execute("DELETE FROM content_fingerprints WHERE job_id = $1", job_id)
+                await conn.execute("DELETE FROM crawl_log WHERE job_id = $1", job_id)
+                await conn.execute("DELETE FROM parsed_items WHERE job_id = $1", job_id)
+                await conn.execute("DELETE FROM job_tasks WHERE job_id = $1", job_id)
+                row = await conn.fetchval(
+                    "DELETE FROM jobs WHERE job_id = $1 RETURNING job_id", job_id
+                )
+                if isinstance(row, dict):
+                    deleted = str(row.get("job_id") or job_id)
+                elif row:
+                    deleted = str(row)
+
+        await self._publish_job_event(event="job_status", job_id=job_id, status="cancelled")
+        return str(deleted)
+
     async def is_job_paused(self, job_id: str) -> bool:
         """True when the job is paused.
 
@@ -835,24 +1018,312 @@ class PostgreSQLClient:
                 job_id,
             )
 
+    async def reserve_job_tasks(self, job_id: str, task_count: int) -> str:
+        """Reserve outstanding work and bring the job back to ``running``.
+
+        Retry flows must do this *before* publishing the messages they are
+        reserving for. A consumer can pick a message up within milliseconds and
+        a worker that still sees a terminal job drops the site as already
+        finished — which is how a retry could report "2 sites requeued" while
+        the job's site list never moved and nothing was ever re-fetched.
+
+        Returns the resulting status, or "" when the job cannot be reopened
+        (missing, or paused).
+        """
+        if task_count <= 0:
+            return ""
+        if not self.system_pool:
+            await self.connect()
+        async with self.system_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """UPDATE jobs
+                      SET active_tasks = active_tasks + $2,
+                          status = CASE
+                              WHEN status IN ('completed', 'failed', 'skipped', 'needs_review')
+                              THEN 'running' ELSE status END,
+                          completed_at = CASE
+                              WHEN status IN ('completed', 'failed', 'skipped', 'needs_review')
+                              THEN NULL ELSE completed_at END
+                    WHERE job_id = $1 AND status <> 'paused'
+                    RETURNING status""",
+                job_id,
+                task_count,
+            )
+        if not row:
+            return ""
+        status = row["status"]
+        await self._publish_job_event(event="job_status", job_id=job_id, status=status)
+        return status
+
+    async def release_job_tasks(self, job_id: str, task_count: int) -> None:
+        """Hand back reserved task slots whose messages were never published.
+
+        Without this, a reservation made for a message that then failed to
+        publish would leave the job waiting forever on work that never arrives.
+        """
+        if task_count <= 0:
+            return
+        if not self.system_pool:
+            await self.connect()
+        async with self.system_pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET active_tasks = GREATEST(active_tasks - $2, 0) "
+                "WHERE job_id = $1",
+                job_id,
+                task_count,
+            )
+
+    async def create_durable_job_task(
+        self,
+        *,
+        task_id: str,
+        job_id: str,
+        topic: str,
+        worker_type: str,
+        payload: dict,
+        dedupe_key: str | None = None,
+        increment_active_tasks: bool = True,
+    ) -> tuple[str, bool]:
+        """Persist a task before publishing it; repeated inserts are harmless."""
+        if not self.system_pool:
+            await self.connect()
+        import json as _json
+
+        async with self.system_pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """INSERT INTO job_tasks
+                           (task_id, job_id, topic, worker_type, payload, dedupe_key)
+                       VALUES ($1::uuid, $2, $3, $4, $5::jsonb, $6)
+                       ON CONFLICT DO NOTHING
+                       RETURNING task_id""",
+                    task_id,
+                    job_id,
+                    topic,
+                    worker_type,
+                    _json.dumps(payload, ensure_ascii=False),
+                    dedupe_key,
+                )
+                if row:
+                    await conn.execute(
+                        """UPDATE jobs
+                              SET active_tasks = active_tasks + $2,
+                                  last_activity_at = NOW(),
+                                  status = CASE
+                                      WHEN status IN ('completed', 'failed', 'skipped', 'needs_review')
+                                      THEN 'running' ELSE status END,
+                                  completed_at = CASE
+                                      WHEN status IN ('completed', 'failed', 'skipped', 'needs_review')
+                                      THEN NULL ELSE completed_at END
+                            WHERE job_id = $1""",
+                        job_id,
+                        1 if increment_active_tasks else 0,
+                    )
+                    return str(row["task_id"]), True
+                existing = await conn.fetchrow(
+                    """SELECT task_id FROM job_tasks
+                        WHERE task_id = $1::uuid
+                           OR ($2 IS NOT NULL AND job_id = $3 AND dedupe_key = $2)
+                        LIMIT 1""",
+                    task_id,
+                    dedupe_key,
+                    job_id,
+                )
+                if not existing:
+                    raise RuntimeError(f"Could not persist or resolve durable task {task_id}")
+                return str(existing["task_id"]), False
+
+    async def claim_durable_job_task(
+        self, task_id: str, worker_type: str, lease_seconds: int = 900
+    ) -> str | None:
+        """Claim a queued task or take over its expired worker lease."""
+        if not self.system_pool:
+            await self.connect()
+        lease_token = str(uuid4())
+        async with self.system_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """UPDATE job_tasks
+                      SET state = 'running', attempts = attempts + 1,
+                          lease_token = $3::uuid,
+                          lease_until = NOW() + ($4 * INTERVAL '1 second'),
+                          updated_at = NOW()
+                    WHERE task_id = $1::uuid AND worker_type = $2
+                      AND (state IN ('pending', 'queued')
+                           OR (state = 'running' AND lease_until < NOW()))
+                    RETURNING task_id, job_id""",
+                task_id,
+                worker_type,
+                lease_token,
+                max(30, int(lease_seconds)),
+            )
+            if row:
+                await conn.execute(
+                    "UPDATE jobs SET last_activity_at = NOW() WHERE job_id = $1",
+                    row["job_id"],
+                )
+        return lease_token if row else None
+
+    async def heartbeat_durable_job_task(
+        self, task_id: str, lease_token: str, lease_seconds: int = 900
+    ) -> bool:
+        if not self.system_pool:
+            await self.connect()
+        async with self.system_pool.acquire() as conn:
+            result = await conn.execute(
+                """UPDATE job_tasks
+                      SET lease_until = NOW() + ($3 * INTERVAL '1 second'),
+                          updated_at = NOW()
+                    WHERE task_id = $1::uuid AND state = 'running'
+                      AND lease_token = $2::uuid""",
+                task_id,
+                lease_token,
+                max(30, int(lease_seconds)),
+            )
+            if result.endswith(" 1"):
+                await conn.execute(
+                    """UPDATE jobs SET last_activity_at = NOW()
+                        WHERE job_id = (SELECT job_id FROM job_tasks WHERE task_id = $1::uuid)""",
+                    task_id,
+                )
+        return result.endswith(" 1")
+
+    async def list_durable_job_tasks_to_dispatch(
+        self,
+        *,
+        limit: int = 100,
+        resend_after_seconds: int = 30,
+        max_attempts: int = 5,
+    ) -> list[dict]:
+        """Return outbox rows and requeue work whose worker lease expired."""
+        if not self.system_pool:
+            await self.connect()
+        exhausted: list[dict] = []
+        async with self.system_pool.acquire() as conn:
+            async with conn.transaction():
+                expired = await conn.fetch(
+                    """SELECT task_id::text AS task_id, job_id
+                         FROM job_tasks
+                        WHERE state = 'running' AND lease_until < NOW()
+                          AND attempts >= $1
+                        FOR UPDATE SKIP LOCKED""",
+                    max(1, int(max_attempts)),
+                )
+                for task in expired:
+                    token = str(uuid4())
+                    claimed = await conn.fetchrow(
+                        """UPDATE job_tasks
+                              SET lease_token = $2::uuid,
+                                  lease_until = NOW() + INTERVAL '1 minute',
+                                  updated_at = NOW()
+                            WHERE task_id = $1::uuid
+                            RETURNING task_id::text AS task_id, job_id""",
+                        task["task_id"],
+                        token,
+                    )
+                    if claimed:
+                        exhausted.append({**dict(claimed), "lease_token": token})
+                await conn.execute(
+                    """UPDATE job_tasks
+                          SET state = 'pending', lease_token = NULL,
+                              lease_until = NULL, updated_at = NOW(),
+                              last_error = 'Worker lease expired; task requeued'
+                        WHERE state = 'running' AND lease_until < NOW()
+                          AND attempts < $1""",
+                    max(1, int(max_attempts)),
+                )
+                rows = await conn.fetch(
+                    """SELECT task_id::text AS task_id, job_id, topic,
+                              worker_type, payload
+                         FROM job_tasks
+                        WHERE state = 'pending'
+                           OR (state = 'queued' AND
+                               (last_dispatched_at IS NULL OR last_dispatched_at <
+                                NOW() - ($2 * INTERVAL '1 second')))
+                        ORDER BY created_at
+                        LIMIT $1""",
+                    max(1, int(limit)),
+                    max(5, int(resend_after_seconds)),
+                )
+        for task in exhausted:
+            await self.complete_job_task(
+                task["job_id"],
+                failed=True,
+                fail_reason=f"Task exceeded the {max_attempts}-attempt recovery limit",
+                task_id=task["task_id"],
+                lease_token=task["lease_token"],
+            )
+        return [dict(row) for row in rows]
+
+    async def mark_durable_job_task_dispatched(self, task_id: str) -> None:
+        if not self.system_pool:
+            await self.connect()
+        async with self.system_pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE job_tasks
+                      SET state = 'queued', last_dispatched_at = NOW(),
+                          updated_at = NOW()
+                    WHERE task_id = $1::uuid AND state IN ('pending', 'queued')""",
+                task_id,
+            )
+
+    async def advance_durable_job_task(
+        self,
+        *,
+        task_id: str,
+        lease_token: str,
+        topic: str,
+        worker_type: str,
+        payload: dict,
+    ) -> bool:
+        """Transfer a leased task to its next durable pipeline stage."""
+        if not self.system_pool:
+            await self.connect()
+        import json as _json
+
+        async with self.system_pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """UPDATE job_tasks
+                          SET topic = $3, worker_type = $4, payload = $5::jsonb,
+                              state = 'pending', lease_token = NULL, lease_until = NULL,
+                              last_dispatched_at = NULL, last_error = NULL,
+                              updated_at = NOW()
+                        WHERE task_id = $1::uuid AND state = 'running'
+                          AND lease_token = $2::uuid
+                        RETURNING job_id""",
+                    task_id,
+                    lease_token,
+                    topic,
+                    worker_type,
+                    _json.dumps(payload, ensure_ascii=False),
+                )
+                if row:
+                    await conn.execute(
+                        "UPDATE jobs SET last_activity_at = NOW() WHERE job_id = $1",
+                        row["job_id"],
+                    )
+        return bool(row)
+
     async def complete_job_task(
         self,
         job_id: str,
         *,
         failed: bool = False,
         fail_reason: str | None = None,
+        task_id: str | None = None,
+        lease_token: str | None = None,
     ) -> str:
         """Settle one crawl message and transition the job when the last one ends.
 
-        Outcome rules:
-          - ``failed=True`` marks the job failed immediately: any page that
-            crashed fails the whole job, and the remaining outstanding
-            messages settle as no-ops (they cannot resurrect it).
-          - otherwise the job completes ONLY when this is the last
-            outstanding task AND the job is still in an active/needs_review
-            state — a recursive job with many sites must never flip to
-            ``completed`` while children are still queued, and must never
-            overwrite a ``failed`` status written by a crashed page.
+                Outcome rules:
+          - A failed task decrements ``active_tasks`` but does not fail the job
+            while other sites are still outstanding.
+                    - Mixed successful and failed sites settle as ``needs_review``.
+                    - When every site fails, the job fails and the failure reason is
+                        recorded for the job detail view.
+          - Otherwise the job completes only when this is the last outstanding
+            task and the job is still active; it never overwrites an existing
+            terminal status or a failure written by another page.
 
         Returns the resulting job status ("" when the job row is gone).
         """
@@ -861,12 +1332,39 @@ class PostgreSQLClient:
         final_status = ""
         async with self.system_pool.acquire() as conn:
             async with conn.transaction():
+                if task_id:
+                    if not lease_token:
+                        return ""
+                    task = await conn.fetchrow(
+                        """UPDATE job_tasks
+                              SET state = $3, lease_token = NULL, lease_until = NULL,
+                                  completed_at = NOW(), updated_at = NOW()
+                            WHERE task_id = $1::uuid AND job_id = $2
+                              AND state = 'running' AND lease_token = $4::uuid
+                            RETURNING job_id""",
+                        task_id,
+                        job_id,
+                        "failed" if failed else "completed",
+                        lease_token,
+                    )
+                    if not task:
+                        return ""
                 if failed:
                     row = await conn.fetchrow(
-                        """UPDATE jobs
-                           SET status = 'failed',
-                               completed_at = COALESCE(completed_at, NOW()),
-                               active_tasks = GREATEST(active_tasks - 1, 0)
+                        f"""UPDATE jobs
+                           SET active_tasks = GREATEST(active_tasks - 1, 0),
+                               status = CASE
+                                   WHEN active_tasks <= 1
+                                        AND status IN ('pending', 'running', 'needs_review')
+                                   THEN {_SETTLE_STATUS_CASE}
+                                   ELSE status
+                               END,
+                               completed_at = CASE
+                                   WHEN active_tasks <= 1
+                                        AND status IN ('pending', 'running', 'needs_review')
+                                   THEN NOW()
+                                   ELSE completed_at
+                               END
                          WHERE job_id = $1
                            AND status NOT IN ('completed', 'paused')
                          RETURNING status""",
@@ -875,19 +1373,12 @@ class PostgreSQLClient:
                     final_status = row["status"] if row else ""
                 else:
                     row = await conn.fetchrow(
-                        """UPDATE jobs
+                        f"""UPDATE jobs
                            SET active_tasks = GREATEST(active_tasks - 1, 0),
                                status = CASE
                                    WHEN active_tasks <= 1
                                         AND status IN ('pending', 'running', 'needs_review')
-                                   THEN CASE
-                                       WHEN EXISTS (
-                                           SELECT 1 FROM crawl_log
-                                           WHERE crawl_log.job_id = jobs.job_id
-                                             AND crawl_log.status = 'completed'
-                                       ) THEN 'completed'
-                                       ELSE 'failed'
-                                   END
+                                   THEN {_SETTLE_STATUS_CASE}
                                    ELSE status END,
                                completed_at = CASE
                                    WHEN active_tasks <= 1
@@ -898,14 +1389,71 @@ class PostgreSQLClient:
                         job_id,
                     )
                     final_status = row["status"] if row else ""
+                    # Each summary is written as one statement that first
+                    # clears the previous summary. A job is settled again by
+                    # every late message that lands on it, and the old plain
+                    # INSERT produced 17 identical "all_sites_failed" rows on a
+                    # single live job — with a stale reason after each retry.
+                    # The DELETE lives in a CTE so this stays one round trip.
+                    if final_status == "skipped":
+                        try:
+                            await conn.execute(
+                                """WITH cleared AS (
+                                       DELETE FROM crawl_log
+                                        WHERE job_id = $1
+                                          AND event_type IN ('datatype_no_match',
+                                                             'all_sites_failed',
+                                                             'some_sites_failed')
+                                   )
+                                   INSERT INTO crawl_log
+                                       (job_id, item_id, url, worker_type, event_type, status, retry_count, details)
+                                   VALUES ($1, NULL, '', 'worker', 'datatype_no_match', 'skipped', 0, $2)""",
+                                job_id,
+                                await self._describe_filtered_result(conn, job_id),
+                            )
+                        except Exception as exc:
+                            logger.debug(
+                                "Could not record datatype no-match for %s: %s", job_id, exc
+                            )
+                    # Some sites failed and the rest did not. The job is not a
+                    # clean pass, but it is not a total failure either, so say
+                    # how the sites split rather than calling the whole crawl
+                    # failed.
+                    elif final_status == "needs_review":
+                        try:
+                            await conn.execute(
+                                """WITH cleared AS (
+                                       DELETE FROM crawl_log
+                                        WHERE job_id = $1
+                                          AND event_type IN ('datatype_no_match',
+                                                             'all_sites_failed',
+                                                             'some_sites_failed')
+                                   )
+                                   INSERT INTO crawl_log
+                                       (job_id, item_id, url, worker_type, event_type, status, retry_count, details)
+                                   VALUES ($1, NULL, '', 'worker', 'some_sites_failed', 'failed', 0, $2)""",
+                                job_id,
+                                await self._describe_mixed_result(conn, job_id),
+                            )
+                        except Exception as exc:
+                            logger.debug(
+                                "Could not record partial failure for %s: %s", job_id, exc
+                            )
                     # Every site failed but the counter ran out — the job must
                     # not turn green. Write a reason so the UI explains the
                     # red status instead of showing a bare "failed".
-                    if final_status == "failed":
+                    elif final_status == "failed":
                         try:
                             await conn.execute(
-                                """INSERT INTO crawl_log
-                                   (job_id, item_id, url, worker_type, event_type, status, retry_count, details)
+                                """WITH cleared AS (
+                                       DELETE FROM crawl_log
+                                        WHERE job_id = $1
+                                          AND event_type IN ('datatype_no_match',
+                                                             'all_sites_failed',
+                                                             'some_sites_failed')
+                                   )
+                                   INSERT INTO crawl_log
+                                       (job_id, item_id, url, worker_type, event_type, status, retry_count, details)
                                    VALUES ($1, NULL, '', 'worker', 'all_sites_failed', 'failed', 0, $2)""",
                                 job_id,
                                 await self._describe_empty_result(conn, job_id),
@@ -924,7 +1472,7 @@ class PostgreSQLClient:
                         )
                     except Exception as exc:
                         logger.debug("Could not record task failure for %s: %s", job_id, exc)
-        if final_status in ("completed", "failed"):
+        if final_status in ("completed", "failed", "skipped", "needs_review"):
             await self._publish_job_event(event="job_status", job_id=job_id, status=final_status)
         return final_status
 
@@ -993,6 +1541,116 @@ class PostgreSQLClient:
             )
         return "No content was stored — every crawled page failed or was skipped"
 
+    async def _describe_filtered_result(self, conn, job_id: str) -> str:
+        """Explain a crawl that finished empty because of datatype filtering.
+
+        A job that asks for one content type (say audio) and only ever reaches
+        pages of another type has not failed — it found nothing it was allowed
+        to capture. Naming the type it wanted and the kinds it actually met
+        keeps the result honest without painting the job red.
+        """
+        try:
+            rows = await conn.fetch(
+                """SELECT details, COUNT(*) AS n
+                     FROM crawl_log
+                    WHERE job_id = $1 AND event_type = 'datatype_filtered'
+                    GROUP BY details
+                    ORDER BY n DESC
+                    LIMIT 8""",
+                job_id,
+            )
+        except Exception as exc:
+            logger.debug("Could not inspect datatype filters for %s: %s", job_id, exc)
+            return "No content matched the requested content type"
+
+        wanted: set[str] = set()
+        met: set[str] = set()
+        turned_away = 0
+        for row in rows or []:
+            details = row["details"] or ""
+            turned_away += row["n"] or 0
+            match = re.search(r"datatype '([a-z]+)'", details)
+            if match:
+                wanted.add(match.group(1))
+            kind = details.split(" ", 1)[0].strip()
+            if kind:
+                met.add(kind)
+        if not wanted or not turned_away:
+            return "No content matched the requested content type"
+
+        asked = "/".join(sorted(wanted))
+        found = "/".join(sorted(met)) or "other kinds"
+        pages = "page" if turned_away == 1 else "pages"
+        return (
+            f"No {asked} content was found — the {turned_away} {pages} this crawl "
+            f"reached held {found} instead, and a crawl restricted to {asked} "
+            "does not capture anything else"
+        )
+
+    async def _describe_mixed_result(self, conn, job_id: str) -> str:
+        """Explain a job where some sites failed while the rest did not.
+
+        This is the shape a restricted crawl usually takes: most pages are of a
+        content type the job never asked for (so they are skipped on purpose)
+        while a handful of links are genuinely broken. Reporting that as a
+        job-wide failure hides the sites that were captured or deliberately
+        skipped; reporting it as a clean pass hides the broken links. Name the
+        split, and name what the failures actually were.
+        """
+        try:
+            rows = await conn.fetch(
+                """SELECT status, COUNT(*) AS n FROM (
+                       SELECT DISTINCT ON (url) url, status
+                         FROM crawl_log
+                        WHERE job_id = $1
+                          AND status IN ('completed', 'failed', 'skipped')
+                          AND event_type NOT IN ('task_failed', 'all_sites_failed',
+                                                 'some_sites_failed', 'datatype_no_match')
+                        ORDER BY url, created_at DESC, log_id DESC
+                   ) AS latest GROUP BY status""",
+                job_id,
+            )
+            reasons = await conn.fetch(
+                """SELECT event_type, COUNT(*) AS n FROM (
+                       SELECT DISTINCT ON (url) url, event_type
+                         FROM crawl_log
+                        WHERE job_id = $1
+                          AND status = 'failed'
+                          AND event_type NOT IN ('task_failed', 'all_sites_failed',
+                                                 'some_sites_failed')
+                        ORDER BY url, created_at DESC, log_id DESC
+                   ) AS latest GROUP BY event_type ORDER BY n DESC LIMIT 3""",
+                job_id,
+            )
+            datatype = await conn.fetchval(
+                "SELECT datatype FROM jobs WHERE job_id = $1", job_id
+            )
+        except Exception as exc:
+            logger.debug("Could not summarise mixed result for %s: %s", job_id, exc)
+            return "Some sites failed while the rest produced nothing"
+
+        counts = {row["status"]: row["n"] for row in rows or []}
+        failed = counts.get("failed", 0)
+        others = counts.get("completed", 0) + counts.get("skipped", 0)
+        if failed == 0:
+            return "Some sites failed while the rest produced nothing"
+
+        named = ", ".join(
+            f"{row['event_type']}" if row["n"] == 1 else f"{row['event_type']} ×{row['n']}"
+            for row in reasons or []
+        )
+        wanted = f" {datatype}" if datatype and datatype != "all" else ""
+        rest = (
+            f"{others} skipped — the requested{wanted} content was not there"
+            if others
+            else "nothing else produced content"
+        )
+        return (
+            f"{failed} of {failed + others} sites failed"
+            + (f" ({named})" if named else "")
+            + f"; {rest}"
+        )
+
     async def fail_job(
         self,
         job_id: str,
@@ -1026,20 +1684,18 @@ class PostgreSQLClient:
         except Exception as exc:
             logger.error("Could not mark job %s failed: %s", job_id, exc)
         try:
-            from app.services.alert_service import notify_system_alert_email, record_system_alert
+            from app.services.alert_service import notify_system_alert_email, record_crash_alert
 
-            alert_id = await record_system_alert(
-                dedupe_key=f"job-failed:{job_id}:{event_type}",
-                title="Crawl job failed",
-                summary=(
-                    f"Job {job_id} was marked failed by {worker_type}. "
-                    f"{(reason or 'No failure reason was recorded').strip()}"
-                )[:2000],
-                category="job_failure",
-                entities=[job_id, worker_type],
+            alert = await record_crash_alert(
+                event_type=event_type,
+                worker_type=worker_type,
+                reason=reason,
+                job_id=job_id,
             )
-            if alert_id:
-                await notify_system_alert_email(alert_id)
+            if alert:
+                await notify_system_alert_email(
+                    alert.alert_id, alert.occurrence_count, alert.emails_sent
+                )
         except Exception as exc:
             logger.warning("Could not raise system alert for failed job %s: %s", job_id, exc)
 
@@ -1056,16 +1712,28 @@ class PostgreSQLClient:
         async with self.system_pool.acquire() as conn:
             rows = await conn.fetch(
                 """SELECT j.job_id, j.user_id, j.url, j.status, j.created_at,
-                          COALESCE(
-                              (SELECT MAX(cl.created_at) FROM crawl_log cl WHERE cl.job_id = j.job_id),
-                              j.created_at
+                          GREATEST(
+                              COALESCE(j.last_activity_at, j.created_at),
+                              COALESCE(
+                                  (SELECT MAX(cl.created_at) FROM crawl_log cl WHERE cl.job_id = j.job_id),
+                                  j.created_at
+                              )
                           ) AS last_activity
                    FROM jobs j
                    WHERE j.status IN ('pending', 'running')
-                     AND COALESCE(
-                             (SELECT MAX(cl.created_at) FROM crawl_log cl WHERE cl.job_id = j.job_id),
-                             j.created_at
+                     AND GREATEST(
+                             COALESCE(j.last_activity_at, j.created_at),
+                             COALESCE(
+                                 (SELECT MAX(cl.created_at) FROM crawl_log cl WHERE cl.job_id = j.job_id),
+                                 j.created_at
+                             )
                          ) < NOW() - ($1 * INTERVAL '1 second')
+                     AND NOT EXISTS (
+                         SELECT 1 FROM job_tasks t
+                          WHERE t.job_id = j.job_id
+                            AND (t.state IN ('pending', 'queued')
+                                 OR (t.state = 'running' AND t.lease_until >= NOW()))
+                     )
                    ORDER BY last_activity""",
                 float(max_inactive_seconds),
             )
@@ -1080,6 +1748,26 @@ class PostgreSQLClient:
                 """SELECT details FROM crawl_log
                    WHERE job_id = $1
                      AND (status = 'failed' OR event_type ILIKE '%error%' OR event_type ILIKE '%failed%')
+                     AND details IS NOT NULL AND details <> ''
+                   ORDER BY created_at DESC LIMIT 1""",
+                job_id,
+            )
+
+    async def get_job_status_note(self, job_id: str) -> str | None:
+        """Return the explanation for a terminal job that did not fail.
+
+        A skipped job stored nothing, and plain "Skipped" reads like a bug: the
+        reason (the crawl only reached content of another type) has to be shown.
+        Kept separate from :meth:`get_job_failure_reason` so a non-failure is
+        never dressed up as one - the UI renders this in a neutral card.
+        """
+        if not self.system_pool:
+            await self.connect()
+        async with self.system_pool.acquire() as conn:
+            return await conn.fetchval(
+                """SELECT details FROM crawl_log
+                   WHERE job_id = $1
+                     AND event_type = 'datatype_no_match'
                      AND details IS NOT NULL AND details <> ''
                    ORDER BY created_at DESC LIMIT 1""",
                 job_id,
@@ -1150,39 +1838,73 @@ class PostgreSQLClient:
 
         async with self.system_pool.acquire() as conn:
             row = await conn.fetchrow(
-                 """INSERT INTO alerts
-                       (alert_type, job_id, item_id, url, title, category, severity, language,
-                        summary, entities, analysis_source, llm_model)
-                    VALUES ('threat',$1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11)
-                   ON CONFLICT (item_id) DO UPDATE SET
-                       job_id = EXCLUDED.job_id,
-                       url = EXCLUDED.url,
-                       title = EXCLUDED.title,
-                       category = EXCLUDED.category,
-                       severity = EXCLUDED.severity,
-                       language = EXCLUDED.language,
-                       summary = EXCLUDED.summary,
-                       entities = EXCLUDED.entities,
-                       analysis_source = EXCLUDED.analysis_source,
-                       llm_model = EXCLUDED.llm_model
-                   RETURNING alert_id""",
+                # `previous` reads the pre-upsert severity from the same snapshot
+                # the DO UPDATE sees, so the caller can tell a first-time
+                # finding from a re-analysis that only re-labelled the same item.
+                # Without it every Kafka redelivery looks like a new alert and
+                # the owner is emailed again for a finding they already have.
+                """WITH previous AS (
+                       SELECT severity FROM alerts WHERE item_id = $2
+                   ), upserted AS (
+                       INSERT INTO alerts
+                             (alert_type, job_id, item_id, url, title, category, severity, language,
+                              summary, entities, analysis_source, llm_model)
+                       VALUES ('threat',$1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11)
+                      ON CONFLICT (item_id) DO UPDATE SET
+                          job_id = EXCLUDED.job_id,
+                          url = EXCLUDED.url,
+                          title = EXCLUDED.title,
+                          category = EXCLUDED.category,
+                          severity = EXCLUDED.severity,
+                          language = EXCLUDED.language,
+                          summary = EXCLUDED.summary,
+                          entities = EXCLUDED.entities,
+                          analysis_source = EXCLUDED.analysis_source,
+                          llm_model = EXCLUDED.llm_model
+                      RETURNING alert_id, (xmax = 0) AS created
+                   )
+                   SELECT upserted.alert_id,
+                          upserted.created,
+                          previous.severity AS previous_severity
+                     FROM upserted
+                     LEFT JOIN previous ON TRUE""",
                 job_id, item_id, url, title or "", category or "", int(severity),
                 language or "", summary or "", _json.dumps(entities or [], ensure_ascii=False),
                 analysis_source or "llm", llm_model or "",
             )
-        return row["alert_id"]
+        return dict(row) if row else None
 
-    async def insert_system_alert(
+    async def upsert_system_alert(
         self,
         *,
-        dedupe_key: str,
+        signature: str,
         title: str,
         summary: str,
         category: str = "system",
         severity: int = 3,
         entities: list[str] | None = None,
-    ) -> str | None:
-        """Insert one admin-only operational alert; duplicate events are ignored."""
+        job_id: str | None = None,
+    ) -> dict | None:
+        """Record one operational event, folding repeats into a single card.
+
+        A crash is not a one-shot thing: the same worker can die on the same
+        ``TimeoutError`` twenty times in a row, and the operator needs one card
+        that says "x20" rather than twenty cards that all say the same thing —
+        and definitely not a single card frozen at "x1" because the first
+        occurrence won the race and every later one was silently dropped.
+
+        So the row is keyed on the crash *signature* (the existing
+        ``UNIQUE(item_id)``, which system alerts carry in ``item_id``) and every
+        repeat increments ``occurrence_count`` and moves ``last_occurrence_at``.
+        ``job_id`` tracks the most recent job so the card can link to it without
+        losing the incident's history, which stays in ``crawl_log``.
+
+        Returns ``{alert_id, occurrence_count, first_seen}``. ``first_seen`` is
+        True only for the insert; the caller uses it to decide whether this
+        warrants an email, so a crash loop notifies once rather than twenty
+        times. The ``xmax = 0`` test is the standard PostgreSQL idiom for
+        "this row came from the INSERT arm, not the DO UPDATE arm".
+        """
         if not self.system_pool:
             await self.connect()
         import json as _json
@@ -1191,14 +1913,59 @@ class PostgreSQLClient:
             row = await conn.fetchrow(
                 """INSERT INTO alerts
                        (alert_type, job_id, item_id, url, title, category, severity,
-                        summary, entities, analysis_source, llm_model)
-                   VALUES ('system', NULL, $1, '', $2, $3, $4, $5, $6::jsonb, 'system', '')
-                   ON CONFLICT (item_id) DO NOTHING
-                   RETURNING alert_id""",
-                dedupe_key, title, category, int(severity), summary or "",
-                _json.dumps(entities or [], ensure_ascii=False),
+                        summary, entities, analysis_source, llm_model, signature,
+                        occurrence_count, last_occurrence_at)
+                   VALUES ('system', $7, $1, '', $2, $3, $4, $5, $6::jsonb, 'system', '',
+                           $1, 1, NOW())
+                   ON CONFLICT (item_id) DO UPDATE SET
+                       occurrence_count   = alerts.occurrence_count + 1,
+                       last_occurrence_at = NOW(),
+                       resolved_at        = NULL,
+                       severity           = EXCLUDED.severity,
+                       summary            = EXCLUDED.summary,
+                       job_id             = EXCLUDED.job_id,
+                       entities           = EXCLUDED.entities
+                   RETURNING alert_id, occurrence_count, emails_sent, (xmax = 0) AS first_seen""",
+                signature, title, category, int(severity), summary or "",
+                _json.dumps(entities or [], ensure_ascii=False), job_id,
             )
-        return row["alert_id"] if row else None
+        return dict(row) if row else None
+
+    async def record_system_alert_email(self, alert_id: str) -> None:
+        """Note that one notification round for this alert has gone out.
+
+        Incremented after a successful send so the backoff advances on the
+        incidents that actually reached someone. A crash that cannot be
+        emailed (no SMTP configured, no admin addresses) must not consume an
+        escalation step, or the next real opportunity to notify is skipped.
+        """
+        if not self.system_pool:
+            await self.connect()
+        async with self.system_pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE alerts SET emails_sent = emails_sent + 1 WHERE alert_id = $1",
+                alert_id,
+            )
+
+    async def resolve_system_alert(self, signature: str) -> bool:
+        """Mark an open system alert as resolved.
+
+        Used by the infrastructure monitor: an outage that has recovered is a
+        fact an operator needs ("since when has this been down?"), not something
+        to erase. The row stays in the feed with a resolved timestamp.
+        """
+        if not self.system_pool:
+            await self.connect()
+        async with self.system_pool.acquire() as conn:
+            return bool(await conn.fetchval(
+                """UPDATE alerts
+                      SET resolved_at = NOW()
+                    WHERE alert_type = 'system'
+                      AND signature = $1
+                      AND resolved_at IS NULL
+                RETURNING TRUE""",
+                signature,
+            ))
 
     async def list_alerts(
         self,
@@ -1244,7 +2011,8 @@ class PostgreSQLClient:
                  LEFT JOIN alert_reads ar
                         ON ar.alert_id = a.alert_id AND ar.user_id = $1
                      WHERE (a.alert_type = 'system' OR a.severity >= $2){unread}{page_scope}{page_type}
-                     ORDER BY a.created_at DESC, a.alert_id DESC
+                     ORDER BY COALESCE(a.last_occurrence_at, a.created_at) DESC,
+                              a.created_at DESC, a.alert_id DESC
                      LIMIT $3 OFFSET $4""",
                  user_id, int(minimum_severity), int(limit), int(offset), *page_params,
                  *((alert_type,) if alert_type != "all" else ()),
@@ -1269,15 +2037,27 @@ class PostgreSQLClient:
 
     async def count_unread_alerts(
         self, *, user_id: str, job_ids: set[str] | None
-    ) -> int:
-        """Unread alert count for the nav badge — the hot path, so it is a
-        single COUNT rather than a full page fetch."""
+    ) -> dict[str, int]:
+        """Unread counts split by kind, for the nav badges.
+
+        Split rather than totalled because the two kinds have different
+        audiences and different urgency: a threat badge means "your content
+        needs looking at", a system badge means "the platform broke". One
+        combined number forces the reader to open the page to find out which
+        they are looking at — and a non-admin, who cannot see system alerts at
+        all, must not be counting them.
+
+        ``job_ids=None`` (admin) sees both. Anyone else has their system count
+        pinned to zero by ``_alert_scope``, so the two audiences cannot blur
+        even if that clause is later refactored.
+        """
         if not self.system_pool:
             await self.connect()
         scope, scope_params = self._alert_scope(job_ids, start_index=2)
         async with self.system_pool.acquire() as conn:
-            value = await conn.fetchval(
-                f"""SELECT COUNT(*)
+            row = await conn.fetchrow(
+                f"""SELECT COUNT(*) FILTER (WHERE a.alert_type = 'system') AS system,
+                           COUNT(*) FILTER (WHERE a.alert_type = 'threat') AS threat
                       FROM alerts a
                  LEFT JOIN alert_reads ar
                         ON ar.alert_id = a.alert_id AND ar.user_id = $1
@@ -1285,7 +2065,9 @@ class PostgreSQLClient:
                        AND ar.alert_id IS NULL""",
                 user_id, *scope_params,
             )
-        return int(value or 0)
+        threat = int(row["threat"] or 0)
+        system = int(row["system"] or 0)
+        return {"threat": threat, "system": system, "total": threat + system}
 
     async def get_alert(self, alert_id: str):
         """One alert row by id, or None. Read state is not joined: callers
@@ -1296,19 +2078,25 @@ class PostgreSQLClient:
             return await conn.fetchrow("SELECT * FROM alerts WHERE alert_id = $1", alert_id)
 
     async def alert_in_scope(self, alert_id: str, job_ids: set[str] | None) -> bool:
-        """True when this alert exists and belongs to a job the caller can read."""
+        """True when this alert exists and is visible to the caller.
+
+        Uses ``_alert_scope`` — the same clause the feed is built from — rather
+        than re-deriving the rule. That is deliberate: system alerts now carry a
+        ``job_id`` so the card can link to the affected job, which made an
+        earlier ``job_id = ANY(...)`` check alone insufficient. A non-admin who
+        *owns* the crashed job would have passed it and could clear an
+        admin-only alert's unread state by guessing its id. Sharing the clause
+        means the read endpoint cannot drift from the feed that gates it.
+        """
         if not self.system_pool:
             await self.connect()
-        if job_ids is None:
-            async with self.system_pool.acquire() as conn:
-                return bool(await conn.fetchval(
-                    "SELECT EXISTS(SELECT 1 FROM alerts WHERE alert_id = $1)",
-                    alert_id,
-                ))
+        scope, scope_params = self._alert_scope(job_ids, start_index=2)
         async with self.system_pool.acquire() as conn:
             return bool(await conn.fetchval(
-                "SELECT EXISTS(SELECT 1 FROM alerts WHERE alert_id = $1 AND job_id = ANY($2::text[]))",
-                alert_id, sorted(job_ids),
+                f"""SELECT EXISTS(
+                        SELECT 1 FROM alerts a
+                         WHERE a.alert_id = $1{scope})""",
+                alert_id, *scope_params,
             ))
 
     async def mark_alert_read(self, user_id: str, alert_id: str) -> bool:
@@ -1856,7 +2644,13 @@ class PostgreSQLClient:
             )
 
     async def update_export_status(self, export_id: str, status: str, file_size_mb: float | None = None):
-        """Update export status and optional file size"""
+        """Update export status and optional file size.
+
+        A transition into ``failed`` also raises an admin-only system alert:
+        an export that dies mid-batch is a platform incident (usually MinIO or
+        disk), not a content problem, and the only visible symptom otherwise is
+        an export row that quietly stops progressing.
+        """
         if not self.system_pool:
             raise RuntimeError("Database not connected")
         async with self.system_pool.acquire() as conn:
@@ -1866,6 +2660,29 @@ class PostgreSQLClient:
                 file_size_mb,
                 export_id,
             )
+        if status == "failed":
+            try:
+                from app.services.alert_service import (
+                    notify_system_alert_email,
+                    record_system_incident,
+                )
+
+                alert = await record_system_incident(
+                    event_type="export_failed",
+                    title="Export failed",
+                    summary=(
+                        f"Export {export_id} failed and will not be retried "
+                        "automatically. Check MinIO reachability and disk space."
+                    )[:2000],
+                    category="export_failure",
+                    entities=[export_id],
+                )
+                if alert:
+                    await notify_system_alert_email(
+                        alert.alert_id, alert.occurrence_count, alert.emails_sent
+                    )
+            except Exception as exc:
+                logger.warning("Could not raise system alert for export %s: %s", export_id, exc)
 
     async def update_export_file_path(self, export_id: str, file_path: str):
         """Update the stored MinIO path for an export."""
@@ -2051,6 +2868,7 @@ class PostgreSQLClient:
     user_id VARCHAR(8) NOT NULL,
     url TEXT NOT NULL,
     language VARCHAR(10) DEFAULT 'am',
+    datatype VARCHAR(20) NOT NULL DEFAULT 'all',
     status VARCHAR(20) DEFAULT 'pending' CHECK (status IN ('pending','running','completed','failed','skipped','needs_review')),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     completed_at TIMESTAMP,
@@ -2065,11 +2883,53 @@ class PostgreSQLClient:
                 "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS assignment_reason VARCHAR(64)"
             )
             await conn.execute(
+                "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS datatype VARCHAR(20) NOT NULL DEFAULT 'all'"
+            )
+            await conn.execute(
+                """CREATE TABLE IF NOT EXISTS job_tasks (
+    task_id UUID PRIMARY KEY,
+    job_id VARCHAR(20) NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    topic VARCHAR(128) NOT NULL,
+    worker_type VARCHAR(32) NOT NULL,
+    payload JSONB NOT NULL,
+    state VARCHAR(16) NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'queued', 'running', 'completed', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    lease_token UUID,
+    lease_until TIMESTAMP,
+    last_dispatched_at TIMESTAMP,
+    last_error TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    completed_at TIMESTAMP
+)"""
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_job_tasks_dispatch "
+                "ON job_tasks (state, last_dispatched_at, created_at)"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_job_tasks_lease "
+                "ON job_tasks (state, lease_until)"
+            )
+            await conn.execute(
+                "ALTER TABLE job_tasks ADD COLUMN IF NOT EXISTS dedupe_key TEXT"
+            )
+            await conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_job_tasks_dedupe "
+                "ON job_tasks (job_id, dedupe_key) WHERE dedupe_key IS NOT NULL"
+            )
+            await conn.execute(
+                "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS last_activity_at "
+                "TIMESTAMP NOT NULL DEFAULT NOW()"
+            )
+            await conn.execute(
                 """CREATE TABLE IF NOT EXISTS jobs (
     job_id VARCHAR(20) PRIMARY KEY DEFAULT generate_job_id(),
     user_id VARCHAR(8) NOT NULL,
     url TEXT NOT NULL,
     language VARCHAR(10) DEFAULT 'am',
+    datatype VARCHAR(20) NOT NULL DEFAULT 'all',
     status VARCHAR(20) DEFAULT 'pending' CHECK (status IN ('pending','running','completed','failed','skipped','needs_review')),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     completed_at TIMESTAMP,
@@ -2336,7 +3196,51 @@ class PostgreSQLClient:
             await conn.execute(
                 "ALTER TABLE alerts ADD COLUMN IF NOT EXISTS alert_type VARCHAR(16) NOT NULL DEFAULT 'threat'"
             )
-            await conn.execute("ALTER TABLE alerts ALTER COLUMN job_id DROP NOT NULL")
+            await conn.execute(
+                "ALTER TABLE alerts ALTER COLUMN job_id DROP NOT NULL"
+            )
+            # Crash grouping for system alerts. `signature` is the normalised
+            # failure fingerprint (worker + exception class + scrubbed message)
+            # that repeats collapse onto; `occurrence_count` and
+            # `last_occurrence_at` are what turn "this crashed again" into a
+            # visible "x12" instead of either a duplicate flood or a frozen
+            # single card. `resolved_at` lets the infrastructure monitor close
+            # an outage without deleting the evidence of it.
+            await conn.execute(
+                "ALTER TABLE alerts ADD COLUMN IF NOT EXISTS signature VARCHAR(64)"
+            )
+            await conn.execute(
+                "ALTER TABLE alerts ADD COLUMN IF NOT EXISTS occurrence_count INTEGER NOT NULL DEFAULT 1"
+            )
+            await conn.execute(
+                "ALTER TABLE alerts ADD COLUMN IF NOT EXISTS last_occurrence_at TIMESTAMP"
+            )
+            await conn.execute(
+                "ALTER TABLE alerts ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMP"
+            )
+            # How many times this system alert has been emailed. Feeds the
+            # exponential backoff in `alert_service`, so it must live on the row:
+            # a purely stateless check cannot tell "has not mailed yet" from
+            # "already mailed at x10" and either over-mails or goes silent.
+            await conn.execute(
+                "ALTER TABLE alerts ADD COLUMN IF NOT EXISTS emails_sent INTEGER NOT NULL DEFAULT 0"
+            )
+            # `item_id` doubles as the dedupe key for system alerts (it carries
+            # the crash signature) and is the ON CONFLICT target for the
+            # occurrence counter. It was VARCHAR(20), sized for the old
+            # "job-failed:JOB123:worker_error" key, which silently truncated —
+            # and truncation collapses distinct signatures onto one card. Widened
+            # to match `signature`; threat alerts store a real item_id and are
+            # unaffected.
+            await conn.execute(
+                "ALTER TABLE alerts ALTER COLUMN item_id TYPE VARCHAR(64)"
+            )
+            await conn.execute(
+                """UPDATE alerts
+                      SET signature = item_id,
+                          last_occurrence_at = COALESCE(last_occurrence_at, created_at)
+                    WHERE alert_type = 'system' AND (signature IS NULL OR signature = '')"""
+            )
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts (created_at DESC)"
             )
@@ -2346,6 +3250,9 @@ class PostgreSQLClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_job ON alerts (job_id)")
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_alerts_type ON alerts (alert_type, created_at DESC)"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_alerts_signature ON alerts (signature) WHERE signature IS NOT NULL"
             )
 
             await conn.execute(

@@ -12,6 +12,7 @@ declare module 'lucide-react' {
   export const ArrowLeft: LucideIcon
   export const Ban: LucideIcon
   export const BarChart3: LucideIcon
+  export const BellRing: LucideIcon
   export const Braces: LucideIcon
   export const Check: LucideIcon
   export const CheckCircle2: LucideIcon
@@ -19,6 +20,7 @@ declare module 'lucide-react' {
   export const ChevronDown: LucideIcon
   export const ChevronLeft: LucideIcon
   export const ChevronRight: LucideIcon
+  export const Circle: LucideIcon
   export const CircleSlash: LucideIcon
   export const CircleX: LucideIcon
   export const ClipboardCheck: LucideIcon
@@ -32,12 +34,14 @@ declare module 'lucide-react' {
   export const FileDown: LucideIcon
   export const FileSearch: LucideIcon
   export const FileText: LucideIcon
+  export const Folder: LucideIcon
   export const FolderSearch: LucideIcon
   export const Funnel: LucideIcon
   export const Gauge: LucideIcon
   export const Globe: LucideIcon
   export const HardDrive: LucideIcon
   export const History: LucideIcon
+  export const Home: LucideIcon
   export const Inbox: LucideIcon
   export const Info: LucideIcon
   export const KeyRound: LucideIcon
@@ -67,6 +71,7 @@ declare module 'lucide-react' {
   export const Settings: LucideIcon
   export const ShieldAlert: LucideIcon
   export const ShieldCheck: LucideIcon
+  export const Siren: LucideIcon
   export const Sparkles: LucideIcon
   export const Square: LucideIcon
   export const Trash2: LucideIcon

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import type { FormEvent } from "react"
 import { Link } from "react-router-dom"
 import {
@@ -12,7 +12,7 @@ import {
   Waypoints,
   XCircle,
 } from "lucide-react"
-import { api, ApiError } from "../api"
+import { api, ApiError, browserIsOffline, CRAWLER_OFFLINE_MESSAGE, NO_CONNECTION_MESSAGE } from "../api"
 import { useAuth } from "../config"
 import type {
   DiscoverResponse,
@@ -85,14 +85,21 @@ const WORKER_TYPES: { value: "" | WorkerType; label: string }[] = [
  * Content types the pipeline can actually fetch and extract. These mirror the
  * backend's extension sets - HTML, PDF, DOCX/ODT, and audio (which is handed to
  * the transcriber) - so the list cannot drift from what the crawler supports.
+ *
+ * Picking a type restricts the crawl to it: only links of that type are
+ * followed and only payloads of that type are captured. HTML pages are still
+ * fetched to discover matching links, but are not stored as articles.
  */
 const DATATYPES: { value: CrawlDatatype; label: string; hint: string }[] = [
-  { value: "all", label: "All types", hint: "Anything the crawler can extract text from" },
-  { value: "html", label: "Web pages", hint: "Ordinary HTML pages" },
-  { value: "pdf", label: "PDF", hint: "PDF documents" },
-  { value: "document", label: "Documents", hint: "Word and OpenDocument files" },
-  { value: "audio", label: "Audio", hint: "Audio files, transcribed to text" },
+  { value: "all", label: "All types", hint: "Follow and capture every content type" },
+  { value: "html", label: "Web pages", hint: "Web pages only" },
+  { value: "pdf", label: "PDF", hint: "PDF files only" },
+  { value: "document", label: "Documents", hint: "Word and OpenDocument files only" },
+  { value: "audio", label: "Audio", hint: "Audio files only, transcribed to text" },
 ]
+
+const DATATYPE_TITLE =
+  "Only this content type is captured. HTML pages are still traversed to find matching links, but not stored."
 
 export default function NewCrawl() {
   const { session } = useAuth()
@@ -112,6 +119,15 @@ export default function NewCrawl() {
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [outcomes, setOutcomes] = useState<SubmitOutcome[] | null>(null)
+  /**
+   * Set the instant a submit starts, before any await.
+   *
+   * `submitting`/`discovering` only disable the button on the next render, and
+   * both handlers await the connectivity check first, so a second click inside
+   * that window ran a whole second submission — which is how one topic search
+   * became two identical jobs. A ref flips synchronously and closes it.
+   */
+  const submitLock = useRef(false)
 
   // --- Topic discovery mode (query -> seed URLs via the discovery-worker) ---
   const [mode, setMode] = useState<"urls" | "discover">("urls")
@@ -305,8 +321,43 @@ export default function NewCrawl() {
     setUrls((prev) => prev.map((u) => (u.key === key ? { ...u, ...patch } : u)))
   }
 
+  /**
+   * Confirm there is a usable connection before starting a crawl.
+   *
+   * The crawl runs server-side, so the browser being online is not enough: it
+   * must also reach the API, and the crawler host itself must have an uplink.
+   * Either failure is surfaced as a plain "connect first" message instead of
+   * letting the request hang or return a generic error.
+   */
+  const ensureConnected = async (): Promise<boolean> => {
+    if (browserIsOffline()) {
+      setError(NO_CONNECTION_MESSAGE)
+      return false
+    }
+    try {
+      const res = await api.checkConnectivity(true)
+      if (!res.online) {
+        setError(CRAWLER_OFFLINE_MESSAGE)
+        return false
+      }
+      return true
+    } catch (reason) {
+      const transportDown =
+        browserIsOffline() || (reason instanceof ApiError && reason.status === 0)
+      setError(
+        transportDown
+          ? NO_CONNECTION_MESSAGE
+          : reason instanceof ApiError
+            ? reason.message
+            : NO_CONNECTION_MESSAGE,
+      )
+      return false
+    }
+  }
+
   const submit = async (e: FormEvent) => {
     e.preventDefault()
+    if (submitLock.current) return
     setError(null)
     setOutcomes(null)
 
@@ -321,32 +372,35 @@ export default function NewCrawl() {
       return
     }
 
-    const recursiveConfig: RecursiveConfig = {}
-    if (maxDepth > 0) {
-      recursiveConfig.enable_extraction = enableExtraction
+    setSubmitting(true)
+    submitLock.current = true
+    try {
+      if (!(await ensureConnected())) return
 
-      if (restrictToDomain && enableExtraction) {
-        const domainPatterns = entries
-          .map((entry) => {
-            try {
-              const url = new URL(entry.trimmed)
-              return url.hostname
-            } catch {
-              return null
-            }
-          })
-          .filter((d): d is string => d !== null)
-        if (domainPatterns.length) {
-          recursiveConfig.link_filter_patterns = [
-            ...(recursiveConfig.link_filter_patterns ?? []),
-            ...domainPatterns,
-          ]
+      const recursiveConfig: RecursiveConfig = {}
+      if (maxDepth > 0) {
+        recursiveConfig.enable_extraction = enableExtraction
+
+        if (restrictToDomain && enableExtraction) {
+          const domainPatterns = entries
+            .map((entry) => {
+              try {
+                const url = new URL(entry.trimmed)
+                return url.hostname
+              } catch {
+                return null
+              }
+            })
+            .filter((d): d is string => d !== null)
+          if (domainPatterns.length) {
+            recursiveConfig.link_filter_patterns = [
+              ...(recursiveConfig.link_filter_patterns ?? []),
+              ...domainPatterns,
+            ]
+          }
         }
       }
-    }
 
-    setSubmitting(true)
-    try {
       const batch = await api.triggerBatch({
         urls: entries.map((entry) => entry.trimmed),
         user_id: session?.user.user_id ?? "",
@@ -371,12 +425,14 @@ export default function NewCrawl() {
         reason instanceof ApiError ? reason.message : "Failed to submit crawl batch",
       )
     } finally {
+      submitLock.current = false
       setSubmitting(false)
     }
   }
 
   const submitDiscover = async (e: FormEvent) => {
     e.preventDefault()
+    if (submitLock.current) return
     setError(null)
     setDiscoverOutcome(null)
 
@@ -387,7 +443,10 @@ export default function NewCrawl() {
     }
 
     setDiscovering(true)
+    submitLock.current = true
     try {
+      if (!(await ensureConnected())) return
+
       const res = await api.discoverJob({
         query,
         network: discoverNetwork,
@@ -404,6 +463,7 @@ export default function NewCrawl() {
         reason instanceof ApiError ? reason.message : "Failed to start topic discovery",
       )
     } finally {
+      submitLock.current = false
       setDiscovering(false)
     }
   }
@@ -458,15 +518,12 @@ export default function NewCrawl() {
               className={cn(inputCls, "font-mono")}
               value={discoverQuery}
               onChange={(e) => setDiscoverQuery(e.target.value)}
-              placeholder="ethiopian telecom news"
+              placeholder="Ethiopian politics, Cybersecurity ..."
               spellCheck={false}
               autoFocus
               required
             />
-            <p className="mt-1 text-[11px] text-slate-500">
-              The discovery worker searches the selected network and fans the results out as
-              crawl seeds — no starting URL needed.
-            </p>
+           
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
@@ -480,10 +537,10 @@ export default function NewCrawl() {
                 value={discoverNetwork}
                 onChange={(e) => setDiscoverNetwork(e.target.value as DiscoveryNetwork)}
               >
-                <option value="all">All layers (surface, deep and dark)</option>
-                <option value="surface">Surface only (clear web)</option>
-                <option value="deep">Deep only (JavaScript / login)</option>
-                <option value="dark">Dark only (Tor)</option>
+                <option value="all">All layers</option>
+                <option value="surface">Surface web</option>
+                <option value="deep">Deep web</option>
+                <option value="dark">Dark web</option>
               </select>
             </div>
             <div>
@@ -495,7 +552,7 @@ export default function NewCrawl() {
                 className={inputCls}
                 value={datatype}
                 onChange={(e) => setDatatype(e.target.value as CrawlDatatype)}
-                title="What kind of content to look for. Pages that turn out to be a different type are still captured."
+                title={DATATYPE_TITLE}
               >
                 {DATATYPES.map((d) => (
                   <option key={d.value} value={d.value} title={d.hint}>
@@ -528,9 +585,9 @@ export default function NewCrawl() {
                 value={language}
                 onChange={(e) => setLanguage(e.target.value)}
               >
-                <option value="en">English (EN)</option>
-                <option value="am">Amharic (AM)</option>
-                <option value="all">Both (AM + EN)</option>
+                <option value="en">English</option>
+                <option value="am">Amharic</option>
+                <option value="all">All</option>
               </select>
             </div>
             {/* Max depth sits beside Language in the same grid rather than in
@@ -552,8 +609,8 @@ export default function NewCrawl() {
               />
               <p className="mt-1 text-[11px] text-slate-500">
                 {maxDepth === 0
-                  ? "Each seed is crawled once - no recursion"
-                  : `Each seed recurses up to depth ${maxDepth}`}
+                  ? "One page per seed"
+                  : `Up to ${maxDepth} levels per seed`}
               </p>
             </div>
           </div>
@@ -694,9 +751,9 @@ export default function NewCrawl() {
                 value={language}
                 onChange={(e) => setLanguage(e.target.value)}
               >
-                <option value="en">English (EN)</option>
-                <option value="am">Amharic (AM)</option>
-                <option value="all">Both (AM + EN)</option>
+                <option value="en">English</option>
+                <option value="am">Amharic</option>
+                <option value="all">All</option>
               </select>
             </div>
             <div>
@@ -714,12 +771,12 @@ export default function NewCrawl() {
                 className="mt-2.5 w-full accent-sky-500"
               />
               <p className="mt-1 text-[11px] text-slate-500">
-                {maxDepth === 0 ? "Single page only - no recursion" : `Recursion up to depth ${maxDepth}`}
+                {maxDepth === 0 ? "One page" : `Up to ${maxDepth} levels`}
               </p>
             </div>
             {/* Same picker as topic mode, so the two forms offer identical
-                choices. Advisory: a link that turns out to be a PDF or an audio
-                file is still captured, whatever is selected here. */}
+                choices. The choice is enforced end to end: a specific type
+                restricts the crawl to links and payloads of that type. */}
             <div className="sm:col-span-2 xl:col-span-1">
               <label className="label" htmlFor="crawl-datatype-url">
                 Content type
@@ -729,7 +786,7 @@ export default function NewCrawl() {
                 className={inputCls}
                 value={datatype}
                 onChange={(e) => setDatatype(e.target.value as CrawlDatatype)}
-                title="What kind of content to look for. Links that turn out to be a different type are still captured."
+                title={DATATYPE_TITLE}
               >
                 {DATATYPES.map((d) => (
                   <option key={d.value} value={d.value} title={d.hint}>
@@ -756,17 +813,14 @@ export default function NewCrawl() {
             </label>
             {allowSignup && allowEmailVerification && (
               <p className="text-[11px] text-slate-500 sm:col-span-3">
-                Signups use your configured seed inbox; usernames and display names are generated from server settings.
-                Verification emails are read and confirmed automatically — no manual steps. Sites requiring
-                phone/SMS verification are marked failed.
+                Uses the configured inbox. SMS-only sites may fail.
               </p>
             )}
           </div>
 
           {(allowLogin || allowSignup) && (
             <p className="text-[11px] text-slate-500">
-              Need a login for a target site? Use the key icon next to each URL to submit that site's
-              username and password — stored encrypted per domain and filled in automatically by the worker.
+              Credentials are encrypted and reused for this domain.
             </p>
           )}
 
@@ -999,7 +1053,7 @@ export default function NewCrawl() {
 
                 {cred.status?.exists && (
                   <p className="mb-3 text-[11px] text-slate-500">
-                    A credential is already stored for this site — submit new values to update it.
+                    Saved. New values replace it.
                   </p>
                 )}
 
@@ -1053,7 +1107,7 @@ export default function NewCrawl() {
                   </button>
                 </div>
                 <p className="mt-3 text-[11px] text-slate-500">
-                  Stored encrypted. The worker fills these in automatically on the next crawl — no manual login needed.
+                  Encrypted and used on the next crawl.
                 </p>
               </div>
             )

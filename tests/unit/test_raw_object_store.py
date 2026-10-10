@@ -10,9 +10,11 @@ import pytest
 from app.common.utils.minio_naming import raw_name, raw_suffix
 from app.services.raw_object_store import (
     RawObjectStore,
+    RawObjectStoreError,
     default_content_type,
     split_path,
 )
+from app.services import raw_object_store
 
 
 class TestRawSuffix:
@@ -56,11 +58,11 @@ class TestRawSuffix:
 class TestRawName:
     def test_uses_the_real_extension(self):
         name = raw_name("surface", "JOB1", "ITEM2", "example.com", ".flac")
-        assert name == "example.com/JOB00000001_ITEM00000002.flac"
+        assert name == "example.com/JOB00000001/ITEM00000002.flac"
 
     def test_defaults_to_html_for_plain_crawls(self):
         assert raw_name("parser", "JOB1", "ITEM2", "example.com") == (
-            "example.com/JOB00000001_ITEM00000002.html"
+            "example.com/JOB00000001/ITEM00000002.html"
         )
 
 
@@ -87,12 +89,78 @@ class TestBuildRef:
             payload=b"fLaC" + b"\x00" * 32,
             content_type="audio/flac",
         )
-        assert ref.object_name == "example.com/JOB00000007_ITEM00000008.flac"
+        assert ref.object_name == "example.com/JOB00000007/ITEM00000008.flac"
         assert ref.content_type == "audio/flac"
         assert ref.size_bytes == 36
-        assert ref.path == "s3://duka-raw-data/example.com/JOB00000007_ITEM00000008.flac"
+        assert ref.path == "s3://duka-raw-data/example.com/JOB00000007/ITEM00000008.flac"
         assert len(ref.sha256) == 64
         assert ref.extension == "flac"
+
+
+class TestRawObjectUpload:
+    def test_retries_transient_minio_failure(self, monkeypatch):
+        import asyncio
+
+        class FakeMinio:
+            attempts = 0
+
+            def bucket_exists(self, bucket):
+                return True
+
+            def put_object(self, **kwargs):
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise OSError("temporary outage")
+
+        client = FakeMinio()
+
+        async def no_wait(_delay):
+            return None
+
+        monkeypatch.setattr(raw_object_store, "_minio_client", lambda: client)
+        monkeypatch.setattr(raw_object_store.asyncio, "sleep", no_wait)
+        store = RawObjectStore()
+        payload = b"%PDF-1.7 original"
+        ref = store.build_ref(
+            job_id="JOB1",
+            item_id="ITEM1",
+            url="https://example.test/file.pdf",
+            worker="surface",
+            payload=payload,
+            content_type="application/pdf",
+        )
+
+        assert asyncio.run(store.put(ref, payload)) is ref
+        assert client.attempts == 2
+
+    def test_raises_after_minio_retries_are_exhausted(self, monkeypatch):
+        import asyncio
+
+        class FailedMinio:
+            def bucket_exists(self, bucket):
+                return True
+
+            def put_object(self, **kwargs):
+                raise OSError("storage unavailable")
+
+        async def no_wait(_delay):
+            return None
+
+        monkeypatch.setattr(raw_object_store, "_minio_client", FailedMinio)
+        monkeypatch.setattr(raw_object_store.asyncio, "sleep", no_wait)
+        store = RawObjectStore()
+        payload = b"audio bytes"
+        ref = store.build_ref(
+            job_id="JOB1",
+            item_id="ITEM1",
+            url="https://example.test/file.mp3",
+            worker="transcribe",
+            payload=payload,
+            content_type="audio/mpeg",
+        )
+
+        with pytest.raises(RawObjectStoreError, match="could not archive original payload"):
+            asyncio.run(store.put(ref, payload))
 
     def test_sha256_is_the_payload_digest_not_the_text_digest(self):
         import hashlib

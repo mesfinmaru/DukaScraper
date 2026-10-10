@@ -112,9 +112,11 @@ export function SelectFilter<T extends string>({
         title={`${label}: ${triggerText}`}
         className="input flex w-full cursor-pointer items-center justify-between gap-2 py-1.5 text-left text-xs"
       >
-        <span className="min-w-0">
-          <span className="text-slate-500">{label}: </span>
-          <span className="truncate font-medium text-slate-200">{triggerText}</span>
+        <span className="flex min-w-0 flex-1 items-center gap-1">
+          <span className="shrink-0 text-slate-500">{label}:</span>
+          <span className="block min-w-0 flex-1 truncate font-medium text-slate-200">
+            {triggerText}
+          </span>
         </span>
         <ChevronDown
           className={cn(
@@ -129,7 +131,7 @@ export function SelectFilter<T extends string>({
           id={listId}
           role="listbox"
           aria-label={label}
-          className="absolute top-full right-0 left-0 z-30 mt-1 max-h-72 overflow-auto rounded-lg border border-slate-700 bg-slate-900 py-1 shadow-xl"
+          className="absolute top-full left-0 z-30 mt-1 max-h-72 w-max min-w-full max-w-[calc(100vw-2rem)] overflow-auto rounded-lg border border-slate-700 bg-slate-900 py-1 shadow-xl"
         >
           {options.map((opt, i) => {
             const isSelected = opt.value === value
@@ -141,18 +143,19 @@ export function SelectFilter<T extends string>({
                   aria-selected={isSelected}
                   onMouseEnter={() => setHighlight(i)}
                   onClick={() => choose(opt.value)}
+                  title={opt.label}
                   className={cn(
-                    "flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-left text-xs",
+                    "flex min-w-max w-full cursor-pointer items-center justify-between gap-2 whitespace-nowrap px-3 py-1.5 text-left text-xs",
                     i === highlight ? "bg-slate-800 text-slate-100" : "text-slate-300",
                   )}
                 >
-                  <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="flex min-w-max items-center gap-1.5 whitespace-nowrap">
                     {isSelected ? (
                       <Check className="h-3 w-3 shrink-0 text-emerald-400" />
                     ) : (
                       <span className="w-3 shrink-0" />
                     )}
-                    <span className="truncate">{opt.label}</span>
+                    <span className="whitespace-nowrap">{opt.label}</span>
                   </span>
                   {opt.count !== undefined && (
                     <span className="shrink-0 font-mono text-[10px] text-slate-500">

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { useTheme } from "../theme"
 import { cn } from "../utils"
 
@@ -17,50 +17,31 @@ import { cn } from "../utils"
 export function Logo({ className }: { className?: string }) {
   const { theme } = useTheme()
   const dark = theme === "dark"
-  // Start as "not loaded": the <img> has not fired `load` yet on first paint,
-  // so this avoids a flash of the text once a cached image arrives.
   const [loaded, setLoaded] = useState(false)
   const [failed, setFailed] = useState(false)
 
-  // Reset when the artwork changes (e.g. a theme-specific asset), otherwise a
-  // previously failed load would suppress the replacement indefinitely.
-  useEffect(() => {
-    setLoaded(false)
-    setFailed(false)
-  }, [dark])
-
-  const showImage = loaded && !failed
-
   return (
-    <span className={cn("inline-flex items-center", className)}>
-      {showImage ? (
+    <span className={cn("relative inline-flex items-center", className)}>
+      {!failed && (
         <img
           src="/duka_logo.png"
           alt="DukaScraper"
-          className={cn("h-full w-auto", dark ? "invert" : undefined)}
+          className={cn("h-full w-auto", dark && "invert", !loaded && "invisible")}
           draggable={false}
+          onLoad={() => setLoaded(true)}
+          onError={() => setFailed(true)}
         />
-      ) : (
+      )}
+      {(!loaded || failed) && (
         <span
           className={cn(
-            "select-none font-semibold tracking-tight",
-            dark ? "text-slate-100" : "text-slate-900",
+            "absolute inset-0 flex items-center select-none font-semibold tracking-tight",
+            "text-slate-100",
           )}
         >
           DukaScraper
         </span>
       )}
-      {/* Always mounted but hidden once the wordmark is visible: this is what
-          reports load success/failure without remounting on every render. */}
-      <img
-        src="/duka_logo.png"
-        alt=""
-        aria-hidden="true"
-        className="hidden"
-        draggable={false}
-        onLoad={() => setLoaded(true)}
-        onError={() => setFailed(true)}
-      />
     </span>
   )
 }

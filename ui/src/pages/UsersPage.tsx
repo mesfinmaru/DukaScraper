@@ -12,6 +12,7 @@ import {
 } from "lucide-react"
 import { api, ApiError } from "../api"
 import { useAuth } from "../config"
+import { HeaderFilter } from "../components/HeaderFilter"
 import type { AdminUserRow } from "../types"
 import { cn, formatDateOnly } from "../utils"
 import {
@@ -41,6 +42,8 @@ export default function UsersPage() {
   const [users, setUsers] = useState<AdminUserRow[] | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  /** Click-to-open dropdown filtering the users table by role. */
+  const [roleFilter, setRoleFilter] = useState<"all" | "user" | "admin">("all")
 
   const [newFullName, setNewFullName] = useState("")
   const [newUsername, setNewUsername] = useState("")
@@ -56,6 +59,11 @@ export default function UsersPage() {
   const { confirm, confirmDialog } = useConfirm()
   const [toggling, setToggling] = useState<string | null>(null)
   const [resetting, setResetting] = useState<string | null>(null)
+
+  /** Rows the role dropdown allows through. */
+  const visibleUsers = (users ?? []).filter(
+    (u) => roleFilter === "all" || u.role === roleFilter,
+  )
 
   const load = useCallback(async () => {
     try {
@@ -337,6 +345,11 @@ export default function UsersPage() {
           ) : !users || users.length === 0 ? (
             <EmptyState icon={<Users className="h-8 w-8" />} title="No users found" />
           ) : (
+            <>
+            {/* Role filter lives in the table header. */}
+            <div className="flex flex-wrap items-center gap-2 border-b border-slate-800/70 px-4 py-2.5">
+              <span className="text-[11px] text-slate-500">{visibleUsers.length} of {users.length} shown</span>
+            </div>
             <div className="table-scroll">
               <table className="w-full">
                 <thead className="border-b border-slate-800 bg-slate-950">
@@ -347,8 +360,21 @@ export default function UsersPage() {
                     <th className="px-2.5 py-2 text-left text-xs font-semibold tracking-wider text-slate-500 uppercase">
                       User ID
                     </th>
-                    <th className="px-2.5 py-2 text-left text-xs font-semibold tracking-wider text-slate-500 uppercase">
-                      Role
+                    <th className="p-0 text-left">
+                      <HeaderFilter
+                        label="Role"
+                        value={roleFilter === "all" ? "" : roleFilter}
+                        options={[
+                          { value: "admin", label: "admin", count: users.filter((u) => u.role === "admin").length },
+                          { value: "user", label: "user", count: users.filter((u) => u.role === "user").length },
+                        ]}
+                        onChange={(v) => setRoleFilter(v === "" ? "all" : (v as "user" | "admin"))}
+                        activeCount={
+                          roleFilter === "all"
+                            ? undefined
+                            : users.filter((u) => u.role === roleFilter).length
+                        }
+                      />
                     </th>
                     <th className="px-2.5 py-2 text-left text-xs font-semibold tracking-wider text-slate-500 uppercase">
                       Status
@@ -363,7 +389,7 @@ export default function UsersPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
-                  {users.map((u) => (
+                  {visibleUsers.map((u) => (
                     <tr key={u.user_id} className="transition hover:bg-slate-800/40">
                       <td data-label="User" className="max-w-[150px] px-2.5 py-2">
                         <p className="truncate text-[13px] leading-tight font-medium text-slate-100" title={u.full_name}>
@@ -482,6 +508,7 @@ export default function UsersPage() {
                 </tbody>
               </table>
             </div>
+            </>
           )}
         </div>
       </div>

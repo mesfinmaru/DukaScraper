@@ -1,6 +1,7 @@
 import { HashRouter, Navigate, Route, Routes } from "react-router-dom"
 import { AppProviders, useAuth } from "./config"
 import { Layout } from "./components/Layout"
+import { RouteErrorBoundary } from "./components/RouteErrorBoundary"
 import { ThemeProvider } from "./theme"
 import Dashboard from "./pages/Dashboard"
 import NewCrawl from "./pages/NewCrawl"
@@ -34,7 +35,14 @@ function AuthenticatedRoutes() {
             <Route index element={<Dashboard />} />
             <Route path="/new-crawl" element={<NewCrawl />} />
             <Route path="/jobs" element={<Jobs />} />
-            <Route path="/jobs/:jobId" element={<JobDetail />} />
+            <Route
+              path="/jobs/:jobId"
+              element={
+                <RouteErrorBoundary fallbackTitle="Job detail unavailable">
+                  <JobDetail />
+                </RouteErrorBoundary>
+              }
+            />
             <Route path="/jobs/:jobId/articles" element={<JobArticles />} />
             <Route path="/search" element={<Search />} />
             <Route path="/storage" element={<Storage />} />

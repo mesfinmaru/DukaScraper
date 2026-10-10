@@ -157,6 +157,87 @@ class TestExtractedTextLookup:
         assert self._resolve({"data": None}) == ""
 
 
+class TestQualityScoreFallback:
+    """Every article must carry a score, even the ones stored without one.
+
+    The deep tier computed a quality score to decide an item's status but never
+    wrote it into the parsed payload, so those objects persisted
+    ``content_quality_score: null``. A job that mixes tiers therefore showed the
+    quality bar on some cards and nothing at all on others.
+    """
+
+    def test_stored_score_is_never_overwritten(self):
+        content = {"extracted_text": "some text here", "content_quality_score": 0.812}
+        articles._ensure_quality_score(content)
+        assert content["content_quality_score"] == 0.812
+        assert "content_quality_score_derived" not in content
+
+    def test_missing_score_is_recomputed_and_flagged(self):
+        content = {
+            "extracted_text": (
+                "The central bank raised rates again this quarter, citing "
+                "persistent inflation across food and fuel prices."
+            ),
+            "content_quality_score": None,
+        }
+        articles._ensure_quality_score(content)
+        # Re-scored with the same heuristic the workers use, so the two tiers
+        # report comparable numbers.
+        assert content["content_quality_score"] == articles.score_text_quality(
+            content["extracted_text"]
+        )
+        assert 0.0 <= content["content_quality_score"] <= 1.0
+        # Flagged, so a read-time value is never mistaken for a recorded one.
+        assert content["content_quality_score_derived"] is True
+
+    def test_no_text_stays_unscored(self):
+        """Nothing to score means no score -- the UI shows a dash, not "0%"."""
+        content = {"extracted_text": "", "content_quality_score": None}
+        articles._ensure_quality_score(content)
+        assert content["content_quality_score"] is None
+        assert "content_quality_score_derived" not in content
+
+    async def test_fetch_parsed_content_backfills_a_deep_tier_object(
+        self, monkeypatch
+    ):
+        """End to end over the real payload shape the deep worker wrote."""
+        payload = json.dumps(
+            {
+                "job_id": "JOB1",
+                "item_id": "ITEM1",
+                "url": "https://example.test/deep",
+                "worker": "deep",
+                "status": "completed",
+                "data": {
+                    "extracted_text": (
+                        "Ethiopian coffee exports rose sharply this season, "
+                        "according to the trade ministry."
+                    ),
+                    "character_count": 90,
+                    "content_quality_score": None,
+                },
+            }
+        ).encode("utf-8")
+        monkeypatch.setattr(
+            articles,
+            "minio_client",
+            type(
+                "M",
+                (),
+                {
+                    "client": _FakeMinioClient(
+                        {("duka-parsed-data", "site/JOB1_ITEM1.json"): payload}
+                    )
+                },
+            )(),
+        )
+        row = {"parsed_json_path": "s3://duka-parsed-data/site/JOB1_ITEM1.json"}
+        await articles._fetch_parsed_content(row)
+
+        assert isinstance(row["parsed_content"]["content_quality_score"], float)
+        assert row["parsed_content"]["content_quality_score_derived"] is True
+
+
 class TestAsyncpgRecordImmutability:
     async def test_endpoint_converts_record_to_dict_before_enriching(self, monkeypatch):
         """Guard the exact bug: an immutable row must never reach the mutator.

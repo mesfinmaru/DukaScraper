@@ -12,6 +12,7 @@ from typing import Any
 from app.language.cleaning.cleaner import clean_and_extract_text as clean_amharic_text
 from app.language.language_detection.detector import ETHIOPIC_LANGUAGES
 from app.language.language_detection.detector import detect_language_from_text as detect_amharic_language
+from app.language.language_filter import filter_language
 from app.language.quality.scorer import score_text_quality
 
 # All languages the pipeline can detect and store
@@ -34,6 +35,7 @@ if APP_ENV == "wsl":
 from app.common.config.settings import settings
 from app.common.logger.logger import setup_logging as _setup_worker_logging
 from app.common.utils.minio_naming import parsed_name, raw_name, site_from_url
+from app.common.utils.export_format import extract_structured_tables, merge_structured_tables
 from app.services.raw_object_store import (
     RawObjectRef,
     RawObjectStore,
@@ -51,6 +53,13 @@ from app.pipeline.schemas import CrawlResult, ParsedItem
 from app.services.content_fingerprint_service import generate_fingerprint
 from app.services.link_extraction_service import LinkExtractionService
 from app.storage.postgres.client import pg_client
+from workers.common import (
+    bind_durable_task_lease,
+    handoff_durable_task,
+    start_durable_task_heartbeat,
+    stop_durable_task_heartbeat,
+    unbind_durable_task_lease,
+)
 from workers.health import HealthServer
 from workers.metrics import WorkerMetrics
 
@@ -65,6 +74,11 @@ logger = logging.getLogger(__name__)
 
 class DuplicateContentError(Exception):
     """Raised when equivalent normalized content was already accepted recently."""
+
+
+class LanguageMismatchError(Exception):
+    """Raised when a concrete language request cannot accept the content."""
+
 
 # --- Configuration ---
 KAFKA_BROKERS = settings.KAFKA_BOOTSTRAP_SERVERS
@@ -303,37 +317,16 @@ async def parse_message(crawl_result: CrawlResult) -> tuple[str, dict[str, Any]]
             preserve_amharic=False,
             plain_text=is_plain_text,
         )
-    detected_language = detect_language_from_text(detection_text, "unknown")
-    doc_lang = document_language(source_html)
-    # Use <html lang> as a strong signal when text detection disagrees with
-    # the document's declared language.  This prevents common misclassifications
-    # (e.g. Amharic pages detected as Tigrinya because of shared Ge'ez chars,
-    # or Bengali/Gujarati pages detected as English because the detector lacks
-    # those script ranges).
-    if doc_lang in SUPPORTED_LANGUAGES and detected_language != doc_lang:
-        if detected_language not in SUPPORTED_LANGUAGES:
-            detected_language = doc_lang
-        elif requested_language == doc_lang:
-            # Text detection disagrees with both the document AND the request;
-            # trust the document's declared language.
-            detected_language = doc_lang
-    elif detected_language not in SUPPORTED_LANGUAGES:
-        detected_language = doc_lang
     if not detection_text:
         detected_language = "unknown"
-    if not extracted_text and detection_text:
-        extracted_text = detection_text
-
-    # --- Language mismatch detection ---
-    language_mismatch = False
-    language_rejection_reason: str | None = None
-    if detected_language not in SUPPORTED_LANGUAGES:
-        language_mismatch = True
-        language_rejection_reason = "unsupported_language"
-        detected_language = "unknown"  # Keep data but mark as unknown
-    elif requested_language in SUPPORTED_LANGUAGES and detected_language != requested_language:
-        language_mismatch = True
-        language_rejection_reason = "language_mismatch"
+    else:
+        language_result = filter_language(detection_text, requested_language)
+        detected_language = language_result.detected_language
+        if not language_result.matches:
+            raise LanguageMismatchError(
+                f"requested={requested_language}, detected={detected_language}, "
+                f"reason={language_result.rejection_reason}"
+            )
 
     # --- Content dedup (Tier 2 exact hash + Tier 3 SimHash) ---
     # The old Redis-backed ContentDedupService was replaced by the Postgres
@@ -375,6 +368,20 @@ async def parse_message(crawl_result: CrawlResult) -> tuple[str, dict[str, Any]]
     title = await asyncio.to_thread(extract_title, source_html)
     publish_date = await asyncio.to_thread(extract_publish_date, source_html, extracted_text)
     sections = await asyncio.to_thread(extract_sections, source_html, detected_language)
+    structured_tables = (
+        await asyncio.to_thread(extract_structured_tables, source_html)
+        if not is_plain_text
+        else []
+    )
+    # The crawler may already have found tables the parser cannot recover from
+    # the markup it was handed — a table the browser read out of a frame, or a
+    # table on a listing page the crawler paged through. Merge rather than
+    # replace, de-duplicating so the same table is not stored twice when the
+    # crawler inlined its frames into ``html`` and the parser sees it too.
+    if not is_plain_text and crawl_result.structured_tables:
+        structured_tables = merge_structured_tables(
+            structured_tables, crawl_result.structured_tables
+        )
     quality_score = score_text_quality(extracted_text)
     banner_leakage = any(marker in extracted_text.lower() for marker in ("{{", "[edit", "ለማስተካከል"))
     structure_valid = bool(sections) and not banner_leakage
@@ -400,17 +407,20 @@ async def parse_message(crawl_result: CrawlResult) -> tuple[str, dict[str, Any]]
         "proxy_ip": None,
         "retry_count": None,
         "sections": sections,
+        "structured_tables": structured_tables,
+        "frames_scraped": int(crawl_result.frames_scraped or 0),
+        "pagination": dict(crawl_result.pagination or {}),
+        "search_forms": list(crawl_result.search_forms or []),
+        "interaction": dict(crawl_result.interaction or {}),
         "content_quality_score": quality_score,
         "structure_valid": structure_valid,
         "banner_leakage": banner_leakage,
         "requested_language": requested_language,
-        "language_mismatch": language_mismatch,
-        "language_rejection_reason": language_rejection_reason,
+        "language_mismatch": False,
+        "language_rejection_reason": None,
     }
 
     status = "failed" if crawl_result.status_code >= 400 and not extracted_text else "completed"
-    if status == "completed" and language_mismatch:
-        status = "needs_review"
     if status == "completed" and (quality_score < 0.35 or not structure_valid):
         status = "needs_review"
 
@@ -560,11 +570,33 @@ async def consume_and_parse():
     try:
         async for message in consumer:
             metrics.record_consumed()
+            health.task_started()
             logger.debug(f"[Kafka Offset {message.offset}] Received new ingestion payload.")
 
             crawl_result: CrawlResult | None = None
+            lease_token = None
+            lease_context = None
+            heartbeat = None
+            task_failed = False
+            settle_task = True
             try:
                 crawl_result = CrawlResult(**json.loads(message.value.decode("utf-8")))
+                if crawl_result.task_id:
+                    lease_token = await pg_client.claim_durable_job_task(
+                        crawl_result.task_id,
+                        "parser",
+                        settings.JOB_TASK_LEASE_SECONDS,
+                    )
+                    if not lease_token:
+                        logger.debug(
+                            "Skipping already-claimed parser task %s",
+                            crawl_result.task_id,
+                        )
+                        continue
+                    heartbeat = start_durable_task_heartbeat(
+                        crawl_result.task_id, lease_token
+                    )
+                    lease_context = bind_durable_task_lease(lease_token)
                 logger.info(f"Processing content from source [{crawl_result.language}]: {crawl_result.url}")
 
                 item_id, parsed_payload = await parse_message(crawl_result)
@@ -602,6 +634,11 @@ async def consume_and_parse():
                     # Per-page failure only — the job's terminal status is owned
                     # by the outstanding-task counter, not by any single item.
                     logger.info("Held item %s for failure (status=failed)", item_id)
+                    task_failed = True
+                    await pg_client.record_crawl_log(
+                        crawl_result.job_id, item_id, crawl_result.url, "parser",
+                        "parser_failed", "failed", details="Parsed item failed validation",
+                    )
                     continue
 
                 if parsed_payload["status"] == "skipped":
@@ -609,7 +646,13 @@ async def consume_and_parse():
                     continue
 
                 # needs_review AND completed both reach the downstream pipeline.
-                await producer.send_and_wait(KAFKA_OUTPUT_TOPIC, output_payload_bytes, key=crawl_result.job_id.encode("utf-8"))
+                await handoff_durable_task(
+                    producer,
+                    task_id=crawl_result.task_id,
+                    topic=KAFKA_OUTPUT_TOPIC,
+                    worker_type="outbox",
+                    message=parsed_payload,
+                )
                 logger.info(
                     "Published item %s to crawl.parsed (status=%s, lang=%s, mismatch=%s)",
                     item_id, parsed_payload["status"],
@@ -618,9 +661,21 @@ async def consume_and_parse():
                 )
 
             except json.JSONDecodeError:
+                task_failed = True
                 logger.warning("Failed to decode message package. Skipping invalid JSON format.")
             except ValidationError as e:
+                task_failed = True
                 logger.warning(f"Skipping invalid crawl result payload: {e}")
+            except LanguageMismatchError as e:
+                logger.info(
+                    "Discarded language-mismatched item %s: %s",
+                    crawl_result.url if crawl_result else "?", e,
+                )
+                if crawl_result:
+                    await pg_client.record_crawl_log(
+                        crawl_result.job_id, crawl_result.item_id, crawl_result.url,
+                        "parser", "language_mismatch", "skipped", details=str(e),
+                    )
             except DuplicateContentError as e:
                 # Duplicate CONTENT is per-item bookkeeping, not a job failure:
                 # the original item already exists, this page just adds nothing.
@@ -628,9 +683,40 @@ async def consume_and_parse():
                     "Skipping duplicate content for %s: %s",
                     crawl_result.url if crawl_result else "?", e,
                 )
+                if crawl_result:
+                    await pg_client.record_crawl_log(
+                        crawl_result.job_id, crawl_result.item_id, crawl_result.url,
+                        "parser", "duplicate_content", "skipped", details=str(e),
+                    )
             except Exception as loop_err:
                 # Never let one bad record kill the consumer loop.
+                task_failed = True
                 logger.error(f"Error handling individual record: {loop_err}", exc_info=True)
+                if crawl_result:
+                    try:
+                        await pg_client.record_crawl_log(
+                            crawl_result.job_id, crawl_result.item_id, crawl_result.url,
+                            "parser", "parser_failed", "failed", details=str(loop_err)[:2000],
+                        )
+                    except Exception:
+                        logger.exception("Could not record parser failure for %s", crawl_result.item_id)
+            except asyncio.CancelledError:
+                settle_task = False
+                raise
+            finally:
+                if heartbeat is not None:
+                    await stop_durable_task_heartbeat(heartbeat)
+                if lease_context is not None:
+                    unbind_durable_task_lease(lease_context)
+                if crawl_result and crawl_result.task_id and lease_token and settle_task:
+                    await pg_client.complete_job_task(
+                        crawl_result.job_id,
+                        failed=task_failed,
+                        fail_reason="parser failed to persist the crawl result" if task_failed else None,
+                        task_id=crawl_result.task_id,
+                        lease_token=lease_token,
+                    )
+                health.task_finished()
 
     except Exception as e:
         logger.critical(f"Fatal error in consumer pipeline loop: {e}", exc_info=True)

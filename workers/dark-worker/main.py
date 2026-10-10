@@ -54,6 +54,7 @@ from app.common.utils.url_utils import is_onion_url, is_valid_http_url
 from app.pipeline.schemas import CrawlRequest, CrawlResult
 from app.services.dead_letter_service import publish_crawl_dead_letter
 from app.services.content_ingestion_service import ContentIngestionService, ContentKind
+from app.services.job_task_queue import enqueue_job_task
 from app.services.page_validation_service import PageValidationService
 from app.services.politeness_service import PolitenessService
 from app.services.raw_object_store import RawObjectStore
@@ -62,8 +63,16 @@ from app.services.tor_http_client import build_tor_http_client
 from app.storage.clickhouse.client import ch_client
 from app.storage.postgres.client import pg_client
 from workers.common import (
+    HttpPageInteraction,
+    bind_durable_task_lease,
     complete_job_task_from_message,
+    claim_durable_task_from_message,
+    enrich_http_page,
     fail_job_from_message,
+    handoff_durable_task,
+    start_durable_task_heartbeat,
+    stop_durable_task_heartbeat,
+    unbind_durable_task_lease,
     wait_while_paused as _wait_while_paused,
 )
 from workers.health import HealthServer
@@ -273,6 +282,7 @@ async def _extract_and_queue_children(
     producer: AIOKafkaProducer,
     request: CrawlRequest,
     html: str,
+    pagination_urls: list[str] | None = None,
 ) -> tuple[list[str], int, int]:
     """Thin wrapper around the shared recursive_crawl_service."""
     if not html:
@@ -285,6 +295,7 @@ async def _extract_and_queue_children(
             html=html,
             consume_topic=CONSUME_TOPIC,
             redis_url=settings.REDIS_URL,
+            pagination_urls=pagination_urls,
         )
     except Exception as exc:
         logger.error("Recursive crawling failed for %s: %s", request.url, exc, exc_info=True)
@@ -317,19 +328,14 @@ async def escalate_to_deep(
 
     escalated = request.model_copy(
         update={
+            "task_id": None,
+            "parent_task_id": request.task_id,
             "worker_type": "deep",
             "retry_count": request.retry_count + 1,
             "escalation_reason": reason,
         },
     )
-    # Transfer this message's outstanding-task slot to the deep message so the
-    # job cannot complete while the escalated page is still in flight.
-    await pg_client.register_job_tasks(request.job_id, 1)
-    await producer.send_and_wait(
-        CONSUME_TOPIC,
-        value=escalated.model_dump_json().encode("utf-8"),
-        key=request.job_id.encode("utf-8"),
-    )
+    await enqueue_job_task(producer, CONSUME_TOPIC, escalated, worker_type="deep")
     logger.warning(
         "[%s] Escalated %s to DEEP worker (reason=%s, retry=%d)",
         request.job_id, request.url, reason, escalated.retry_count,
@@ -417,7 +423,8 @@ async def process_request(
     except Exception as dedup_err:
         logger.debug("Job status check failed (non-fatal): %s", dedup_err)
 
-    item_id = await pg_client.allocate_item_id()
+    item_id = request.item_id or await pg_client.allocate_item_id()
+    request.item_id = item_id
     await publish_job_stage(
         job_id=request.job_id, url=request.url, stage="site_started", state="active",
     )
@@ -526,6 +533,30 @@ async def process_request(
 
     # --- Page validation ---
     validation = PageValidationService.validate(final_url, html, status_code, request.language)
+    datatype = getattr(request, "datatype", "all")
+    language_matches = validation.status != "language_mismatch"
+    if ContentIngestionService.should_skip_html_language_mismatch(
+        language_matches, datatype
+    ):
+        await pg_client.record_crawl_log(
+            request.job_id, item_id, final_url, WORKER_TYPE,
+            validation.reason, "skipped", request.retry_count,
+            details=f"detected={validation.language}; requested={request.language}",
+        )
+        await publish_job_stage(
+            job_id=request.job_id, url=request.url, stage="site_finished",
+            state="passed", detail=f"skipped: {validation.reason}",
+        )
+        logger.info(
+            "[%s] Skipping language mismatch for %s (detected=%s, requested=%s)",
+            request.job_id, request.url, validation.language, request.language,
+        )
+        return
+    if not language_matches:
+        logger.info(
+            "[%s] Traversing %s-language HTML as a %s discovery page",
+            request.job_id, validation.language, datatype,
+        )
     if validation.status == "failed":
         # Also escalate hard failures to deep worker (browser may handle it)
         logger.warning(
@@ -570,16 +601,66 @@ async def process_request(
             )
             return
 
+    # --- Page interaction: frames, tables, pagination ---
+    # Same treatment as the surface worker, deliberately budgeted smaller: every
+    # frame costs a separate round trip over Tor. Same-site frames are inlined
+    # (so their text/links/tables stop being invisible) and pagination URLs are
+    # re-admitted to the child queue instead of being dropped as non-content.
+    interaction = HttpPageInteraction(html=html)
+    _datatype = getattr(request, "datatype", "all")
+    if (
+        html
+        and settings.PAGE_INTERACTION_ENABLED
+        and ContentIngestionService.accepts_datatype(ContentKind.HTML, _datatype)
+    ):
+        try:
+            interaction = await enrich_http_page(
+                http_client,
+                final_url or request.url,
+                html,
+                headers=DEFAULT_HEADERS,
+                timeout=READ_TIMEOUT,
+                max_frames=min(2, int(settings.HTTP_FRAME_MAX_FETCHES)),
+                max_depth=1,
+            )
+            html = interaction.html
+        except Exception as interaction_err:
+            logger.debug(
+                "[%s] Interaction pass failed (non-fatal): %s",
+                request.job_id, interaction_err,
+            )
+
     # --- Recursive link extraction ---
     extracted_links, queued_count, skipped_count = [], 0, 0
     if html:
         extracted_links, queued_count, skipped_count = await _extract_and_queue_children(
-            producer, request, html,
+            producer, request, html, interaction.pagination_urls,
         )
+
+    # --- Datatype enforcement ---
+    # Only traverse ordinary pages for links when a specific type was asked for;
+    # never store the page itself as an article.
+    datatype = getattr(request, "datatype", "all")
+    if not ContentIngestionService.accepts_datatype(ContentKind.HTML, datatype):
+        await pg_client.record_crawl_log(
+            request.job_id, item_id, final_url, WORKER_TYPE,
+            "datatype_filtered", "skipped", request.retry_count,
+            details=f"html not wanted for datatype '{datatype}'",
+        )
+        await publish_job_stage(
+            job_id=request.job_id, url=request.url, stage="site_finished",
+            state="passed", detail=f"skipped: not {datatype}",
+        )
+        logger.info(
+            "[%s] Not capturing %s (html) — datatype=%s",
+            request.job_id, request.url, datatype,
+        )
+        return
 
     # --- Build CrawlResult ---
     result = CrawlResult(
         job_id=request.job_id,
+        task_id=request.task_id,
         item_id=item_id,
         url=final_url,
         worker=WORKER_TYPE,
@@ -593,6 +674,15 @@ async def process_request(
         duplicate_links_skipped=skipped_count,
         was_escalated=request.retry_count > 0,
         escalation_reason=request.escalation_reason,
+        structured_tables=interaction.structured_tables,
+        frames_scraped=interaction.frames_scraped,
+        pagination={
+            "kind": interaction.pagination.get("kind", "none"),
+            "page_param": interaction.pagination.get("page_param"),
+            "next_urls": interaction.pagination_urls,
+            "count": len(interaction.pagination_urls),
+        } if interaction.pagination else {},
+        search_forms=interaction.search_forms,
     )
 
     payload_bytes = result.model_dump_json().encode("utf-8")
@@ -603,10 +693,10 @@ async def process_request(
         logger.warning("MinIO upload failed for %s — continuing to Kafka.", request.job_id)
 
     # --- Kafka output ---
-    await producer.send_and_wait(
-        PRODUCE_TOPIC,
-        value=payload_bytes,
-        key=request.job_id.encode("utf-8"),
+    result.task_id = request.task_id
+    await handoff_durable_task(
+        producer, task_id=request.task_id, topic=PRODUCE_TOPIC,
+        worker_type="parser", message=result,
     )
 
     # --- DB bookkeeping ---
@@ -652,6 +742,23 @@ async def _process_non_html_content(
     using the persistent Tor client; audio is handed off to the transcribe-
     worker so it never blocks the dark crawl loop.
     """
+    datatype = getattr(request, "datatype", "all")
+    if not ContentIngestionService.accepts_datatype(kind, datatype):
+        await pg_client.record_crawl_log(
+            request.job_id, item_id, request.url, WORKER_TYPE,
+            "datatype_filtered", "skipped", request.retry_count,
+            details=f"{kind.value} not wanted for datatype '{datatype}'",
+        )
+        await publish_job_stage(
+            job_id=request.job_id, url=request.url, stage="site_finished",
+            state="passed", detail=f"skipped: not {datatype}",
+        )
+        logger.info(
+            "[%s] Skipping %s (%s) — datatype=%s",
+            request.job_id, request.url, kind.value, datatype,
+        )
+        return
+
     await publish_job_stage(
         job_id=request.job_id, url=request.url, stage="fetching", state="active",
         detail=f"non_html:{kind.value}",
@@ -711,6 +818,7 @@ async def _process_non_html_content(
 
     result = CrawlResult(
         job_id=request.job_id,
+        task_id=request.task_id,
         item_id=item_id,
         url=ingestion.final_url,
         worker=WORKER_TYPE,
@@ -726,10 +834,9 @@ async def _process_non_html_content(
         raw_size_bytes=raw_ref.size_bytes if raw_ref else None,
         raw_sha256=raw_ref.sha256 if raw_ref else None,
     )
-    await producer.send_and_wait(
-        PRODUCE_TOPIC,
-        value=result.model_dump_json().encode("utf-8"),
-        key=request.job_id.encode("utf-8"),
+    await handoff_durable_task(
+        producer, task_id=request.task_id, topic=PRODUCE_TOPIC,
+        worker_type="parser", message=result,
     )
     await pg_client.record_crawl_log(
         request.job_id, item_id, ingestion.final_url, WORKER_TYPE,
@@ -763,11 +870,19 @@ async def process_message_safely(
     An exception escaping ``process_request`` fails the job with the error as
     its failure reason so it never stays in ``running`` forever.
     """
+    task_id, lease_token = await claim_durable_task_from_message(message_value, WORKER_TYPE)
+    if task_id and not lease_token:
+        logger.debug("[%s] Skipping already-claimed durable task %s", WORKER_TYPE, task_id)
+        return
+    heartbeat = start_durable_task_heartbeat(task_id, lease_token)
+    lease_context = bind_durable_task_lease(lease_token)
     failed_reason: str | None = None
+    cancelled = False
     try:
         async with semaphore:
             await process_request(producer, http_client, message_value)
     except asyncio.CancelledError:
+        cancelled = True
         raise
     except Exception as exc:
         logger.error("Unhandled exception in dark worker task: %s", exc, exc_info=True)
@@ -779,12 +894,16 @@ async def process_message_safely(
             failed_reason,
         )
     finally:
-        await complete_job_task_from_message(
-            message_value,
-            worker_type=WORKER_TYPE,
-            failed=failed_reason is not None,
-            fail_reason=failed_reason,
-        )
+        unbind_durable_task_lease(lease_context)
+        await stop_durable_task_heartbeat(heartbeat)
+        if not cancelled:
+            await complete_job_task_from_message(
+                message_value,
+                worker_type=WORKER_TYPE,
+                failed=failed_reason is not None,
+                fail_reason=failed_reason,
+                lease_token=lease_token,
+            )
 
 
 # =========================================================================
@@ -877,8 +996,10 @@ async def main() -> None:
             metrics.record_consumed()
             logger.debug("Received message from topic '%s' (partition=%s, offset=%s)",
                          CONSUME_TOPIC, message.partition, message.offset)
-            task = asyncio.create_task(
-                process_message_safely(producer, http_client, message.value)
+            task = health.track_task(
+                asyncio.create_task(
+                    process_message_safely(producer, http_client, message.value)
+                )
             )
             tasks.add(task)
 

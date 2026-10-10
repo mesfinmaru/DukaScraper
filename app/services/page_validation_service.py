@@ -8,11 +8,11 @@ from urllib.parse import unquote, urlparse
 from bs4 import BeautifulSoup
 
 from app.language.cleaning.cleaner import clean_and_extract_text
-from app.language.language_detection.detector import ETHIOPIC_LANGUAGES, detect_language_from_text
+from app.language.language_filter import filter_language
 
 # All languages the pipeline can detect and store
 # Quality over quantity: only Ethiopian local languages + English
-SUPPORTED_LANGUAGES = ETHIOPIC_LANGUAGES | {"en"}
+SUPPORTED_LANGUAGES = {"am", "en", "om", "ti", "so", "sg", "sid"}
 
 # Languages the LLM analysis step can fully process
 PIPELINE_LANGUAGES = {"am", "en"}
@@ -69,29 +69,11 @@ class PageValidationService:
         ):
             return PageValidation("skipped", "homepage", "unknown")
 
-        language = detect_language_from_text(fallback, "unknown")
-        # Navigation/footer text can skew statistical detection on otherwise
-        # well-formed pages. Honour the document language when it is one of
-        # the pipeline's supported languages.
-        document_language = (soup.html.get("lang", "") if soup.html else "").lower().split("-", 1)[0]
-        # Use <html lang> as a strong override when text detection disagrees
-        # with the document's declared language AND the expected language.
-        if document_language in SUPPORTED_LANGUAGES:
-            if language not in SUPPORTED_LANGUAGES or document_language == expected_language:
-                language = document_language
-        if language not in SUPPORTED_LANGUAGES:
-            return PageValidation("needs_review", "unsupported_language", language)
-        if expected_language in SUPPORTED_LANGUAGES and language != expected_language:
-            # langdetect can misidentify short or repetitive texts.  Use the
-            # <title> text as a secondary signal before declaring a mismatch.
-            title_text = (soup.title.get_text(" ", strip=True) if soup.title else "") or ""
-            title_lang = detect_language_from_text(title_text, "unknown")
-            if title_lang == expected_language:
-                language = expected_language
-            else:
-                # Return completed (not needs_review) so that:
-                # 1. Children are still queued (recursive crawl continues)
-                # 2. The CrawlResult reaches the parser for proper language
-                #    filtering at the paragraph level (parser handles mismatch)
-                return PageValidation("completed", "language_mismatch", language)
-        return PageValidation("completed", "valid_content", language)
+        language_result = filter_language(fallback, expected_language)
+        if not language_result.matches:
+            return PageValidation(
+                "language_mismatch",
+                language_result.rejection_reason or "language_mismatch",
+                language_result.detected_language,
+            )
+        return PageValidation("completed", "valid_content", language_result.detected_language)

@@ -103,7 +103,9 @@ class TestEmail:
         _, body = svc.build_alert_email(_alert())
         # "Short" is the point: the email nudges, the page carries the detail.
         assert len(body.splitlines()) < 15
-        assert "5/5" in body
+        # Professional incident priority, not a bare n/5 rank.
+        assert "P1 — Critical" in body
+        assert "5/5" not in body
         assert "JOB1791087313758" in body
         assert "TPLF" in body
 
@@ -138,13 +140,80 @@ class TestRecordAlert:
         pg.upsert_alert.assert_not_called()
 
     async def test_high_severity_is_persisted(self, monkeypatch):
-        pg = SimpleNamespace(upsert_alert=AsyncMock(return_value="ALR1"))
+        pg = SimpleNamespace(upsert_alert=AsyncMock(return_value={
+            "alert_id": "ALR1", "created": True, "previous_severity": None,
+        }))
         monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
         got = await svc.record_alert(
             job_id="J", item_id="I", url="u", severity=5, entities=["A"]
         )
-        assert got == "ALR1"
+        assert got.alert_id == "ALR1"
+        assert got.created is True
+        assert got.escalated is True
         pg.upsert_alert.assert_awaited_once()
+
+    async def test_a_missing_row_returns_none(self, monkeypatch):
+        pg = SimpleNamespace(upsert_alert=AsyncMock(return_value=None))
+        monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
+        assert await svc.record_alert(job_id="J", item_id="I", url="u", severity=5) is None
+
+
+class TestNotificationOnNewFindingsOnly:
+    """Email on a first sighting or an escalation — never on a repeat.
+
+    Kafka is at-least-once and several code paths re-analyse an item (retry,
+    redelivery, a second pass after a fallback label), so ``record_alert`` runs
+    more than once for the same finding. Mailing on every call sends the owner
+    the same threat repeatedly, and an inbox that repeats itself gets filtered —
+    which is indistinguishable from having no alerting at all.
+    """
+
+    @staticmethod
+    def _pg(created: bool, previous, severity=5):
+        return SimpleNamespace(upsert_alert=AsyncMock(return_value={
+            "alert_id": "ALR1", "created": created, "previous_severity": previous,
+        }))
+
+    async def test_a_first_sighting_notifies(self, monkeypatch):
+        pg = self._pg(created=True, previous=None)
+        monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
+        got = await svc.record_alert(job_id="J", item_id="I", url="u", severity=5)
+        assert got.escalated is True
+
+    async def test_an_identical_redelivery_does_not_notify(self, monkeypatch):
+        pg = self._pg(created=False, previous=5, severity=5)
+        monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
+        got = await svc.record_alert(job_id="J", item_id="I", url="u", severity=5)
+        assert got.escalated is False
+
+    async def test_an_escalation_notifies(self, monkeypatch):
+        """A finding that gets worse between passes is news, even though the
+        alert row already exists."""
+        pg = self._pg(created=False, previous=4, severity=5)
+        monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
+        got = await svc.record_alert(job_id="J", item_id="I", url="u", severity=5)
+        assert got.escalated is True
+
+    async def test_a_downgrade_does_not_notify(self, monkeypatch):
+        """4 -> 5 -> 4 is not an escalation; the recipient already saw it."""
+        pg = self._pg(created=False, previous=5, severity=4)
+        monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
+        got = await svc.record_alert(job_id="J", item_id="I", url="u", severity=4)
+        assert got.escalated is False
+
+    async def test_repeated_redelivery_notifies_exactly_once(self, monkeypatch):
+        """The end-to-end shape of the bug: three deliveries, one email."""
+        pg = self._pg(created=True, previous=None)
+        monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
+        notified = []
+        for _ in range(3):
+            alert = await svc.record_alert(job_id="J", item_id="I", url="u", severity=5)
+            if alert.escalated:
+                notified.append(alert.alert_id)
+            pg.upsert_alert.return_value = {
+                "alert_id": "ALR1", "created": False, "previous_severity": 5,
+            }
+        assert len(notified) == 1
 
 
 class TestNotifyAlertEmail:

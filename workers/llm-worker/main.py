@@ -940,6 +940,7 @@ Source URL: {url}
 Goal:
 - Summarize the main idea, key facts, and why the content matters.
 - This is not limited to intelligence-related content; summarize any meaningful article, post, forum discussion, announcement, report, or public update.
+- Start the summary directly with WHAT THE CONTENT IS ABOUT — the subject, event, claim or finding. NEVER open with meta phrases such as "The provided text is", "This text discusses", "The content is about", "The article talks about", "The given document" or any equivalent in any language; the reader already knows a text was provided.
 - If the content is primarily Amharic, write the summary in Amharic. Otherwise write the summary in English.
 - Do not invent facts. Use only what is present in the content.
 - Ignore boilerplate, ads, tracking links, and repeated site navigation noise.
@@ -1188,9 +1189,18 @@ async def store_prompt_snapshot(
                 "confidence": intelligence.get("confidence"),
             },
         }
-        # Same site-folder layout as the raw/parsed objects, so one item's raw
+        # Same site/job/item path as the raw/parsed objects, so one item's raw
         # HTML, parsed JSON and audit snapshot sit side by side in the browser.
-        object_name = f"{site_from_url(url)}/{item_id}_llm_context.json"
+        from app.common.utils.minio_naming import item_object_name
+
+        object_name = item_object_name(
+            "llm",
+            "context",
+            job_id,
+            item_id,
+            "_llm_context.json",
+            site_from_url(url),
+        )
         payload = json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8")
         from io import BytesIO
 
@@ -1504,7 +1514,15 @@ async def analyze_parsed_item(parsed_item) -> str:
 
 
 async def _maybe_raise_alert(parsed_item, intelligence) -> None:
-    """Mirror a high-severity finding into the alert feed and email the owner.
+    """Mirror a high-severity finding into the alert feed and email on new.
+
+    Emails only when the finding is genuinely new — a first sighting, or an
+    existing alert whose severity has gone *up*. Kafka is at-least-once and the
+    analysis runs more than once per item in several paths (retry, queue
+    redelivery, a second pass after a fallback label), so keying the email off
+    "an alert row exists" sends the owner the same threat repeatedly. An inbox
+    that repeats itself gets filtered, and a filtered inbox is the same as no
+    alerting at all.
 
     Never raises: alerting is downstream of the analysis, and a mail server
     outage must not turn a successfully-analysed item into a retried one. The
@@ -1512,7 +1530,7 @@ async def _maybe_raise_alert(parsed_item, intelligence) -> None:
     strictly better than an infinite re-analysis loop burning LLM quota.
     """
     try:
-        alert_id = await record_alert(
+        alert = await record_alert(
             job_id=parsed_item.job_id,
             item_id=parsed_item.item_id,
             url=parsed_item.url,
@@ -1528,12 +1546,12 @@ async def _maybe_raise_alert(parsed_item, intelligence) -> None:
     except Exception:
         logger.exception("Could not raise alert for item %s", parsed_item.item_id)
         return
-    if not alert_id:
+    if alert is None or not alert.escalated:
         return
     try:
-        await notify_alert_email(parsed_item.job_id, alert_id)
+        await notify_alert_email(parsed_item.job_id, alert.alert_id)
     except Exception:
-        logger.exception("Alert email delivery failed for %s", alert_id)
+        logger.exception("Alert email delivery failed for %s", alert.alert_id)
 
 
 async def _persist_analysis(
@@ -1864,7 +1882,7 @@ async def _settle_queued_item(item) -> tuple[str, str]:
     return item.item_id, outcome
 
 
-async def run_analysis_batches() -> None:
+async def run_analysis_batches(health=None) -> None:
     """Drain the durable queue in bounded batches until cancelled.
 
     Claims up to ``LLM_BATCH_SIZE`` items and analyses the whole batch
@@ -1900,18 +1918,24 @@ async def run_analysis_batches() -> None:
                 "Analysing %d queued item(s): %s",
                 len(claimed), ", ".join(item.item_id for item in claimed[:8]),
             )
-            results = await asyncio.gather(
-                *(_settle_queued_item(item) for item in claimed),
-                return_exceptions=True,
-            )
-            settled = [
-                item_id
-                for item_id, outcome in (
-                    (r[0], r[1]) if isinstance(r, tuple) else ("", "") for r in results
+            if health is not None:
+                health.task_started()
+            try:
+                results = await asyncio.gather(
+                    *(_settle_queued_item(item) for item in claimed),
+                    return_exceptions=True,
                 )
-                if outcome == ANALYSIS_DONE
-            ]
-            await analysis_queue.settle_success(settled)
+                settled = [
+                    item_id
+                    for item_id, outcome in (
+                        (r[0], r[1]) if isinstance(r, tuple) else ("", "") for r in results
+                    )
+                    if outcome == ANALYSIS_DONE
+                ]
+                await analysis_queue.settle_success(settled)
+            finally:
+                if health is not None:
+                    health.task_finished()
 
         except asyncio.CancelledError:
             raise
@@ -2022,7 +2046,7 @@ async def main():
         # soon as the row exists, so the durable queue owns the work from that
         # moment on: a crash here loses nothing that was not already persisted.
         if QUEUE_ENABLED:
-            batch_task = asyncio.create_task(run_analysis_batches())
+            batch_task = asyncio.create_task(run_analysis_batches(health))
             logger.info(
                 "LLM analysis running from the durable queue (batch=%d, "
                 "max_concurrent=%d, poll=%.1fs)",
@@ -2031,6 +2055,7 @@ async def main():
 
         async for msg in consumer:
             metrics.record_consumed()
+            health.task_started()
             try:
                 if QUEUE_ENABLED:
                     await enqueue_parsed_item(msg.value)
@@ -2049,6 +2074,8 @@ async def main():
                 metrics.record_error("processing_error")
                 metrics.record_processed("error")
                 logger.error("Message processing failed: %s", exc, exc_info=True)
+            finally:
+                health.task_finished()
             # Commit regardless of processing outcome.
             await _commit(consumer)
     except asyncio.CancelledError:

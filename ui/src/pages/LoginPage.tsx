@@ -45,7 +45,6 @@ export default function LoginPage() {
       <div className="w-full max-w-sm">
         <div className="mb-8 flex flex-col items-center gap-3 text-center">
           <Logo className="h-12 w-auto" />
-          <p className="mt-1 text-xs text-slate-400">Intelligent web intelligence, at your command.</p>
         </div>
 
         <form
@@ -63,7 +62,7 @@ export default function LoginPage() {
               className="input"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="admin"
+              placeholder="username"
               autoComplete="username"
               autoFocus
               required

@@ -40,6 +40,7 @@ from app.common.constants.worker_assignment import assign_worker
 from app.common.logger.logger import logger
 from app.pipeline.schemas import CrawlRequest, SearchRequest
 from app.services.link_extraction_service import LinkExtractionService
+from app.services.job_task_queue import enqueue_job_task
 from app.storage.postgres.client import pg_client
 
 try:
@@ -438,20 +439,14 @@ class TopicDiscoveryService:
         if not seeds:
             return {"seeds": 0, "queued": 0}
 
-        await pg_client.register_job_tasks(request.job_id, len(seeds))
-
         queued = 0
         for url in seeds:
             child = build_seed_crawl_request(request, url)
+            child.parent_task_id = request.task_id
             try:
-                await producer.send_and_wait(
-                    topic,
-                    value=child.model_dump_json().encode("utf-8"),
-                    key=request.job_id.encode("utf-8"),
-                )
+                await enqueue_job_task(producer, topic, child)
                 queued += 1
             except Exception as exc:
-                await pg_client.complete_job_task(request.job_id)
                 logger.warning("[%s] Failed to queue seed %s: %s", request.job_id, url, exc)
 
         logger.info(
@@ -475,6 +470,7 @@ def build_seed_crawl_request(request: SearchRequest, url: str) -> CrawlRequest:
         job_id=request.job_id,
         url=url,
         language=request.language,
+        datatype=getattr(request, "datatype", "all"),
         worker_type=assign_worker(url),
         depth=0,
         max_depth=request.max_depth,

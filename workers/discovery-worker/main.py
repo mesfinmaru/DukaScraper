@@ -44,7 +44,14 @@ from app.common.logger.logger import setup_logging as _setup_worker_logging
 from app.pipeline.schemas import SearchRequest
 from app.services.discovery_service import TopicDiscoveryService
 from app.storage.postgres.client import pg_client
-from workers.common import fail_job_from_message, wait_while_paused as _wait_while_paused
+from workers.common import (
+    claim_durable_task_from_message,
+    complete_job_task_from_message,
+    fail_job_from_message,
+    start_durable_task_heartbeat,
+    stop_durable_task_heartbeat,
+    wait_while_paused as _wait_while_paused,
+)
 from workers.health import HealthServer
 from workers.metrics import WorkerMetrics
 
@@ -102,9 +109,6 @@ async def process_request(
     await _wait_while_paused(request.job_id)
 
     result = await discovery.fan_out(producer, request, PRODUCE_TOPIC)
-    # Settle this worker's own root task last: if it went first the job could
-    # complete before the seeds were published.
-    await pg_client.complete_job_task(request.job_id)
     logger.info(
         "[%s] Discovery complete: network=%s query=%r seeds=%d queued=%d",
         request.job_id, request.network, request.query, result["seeds"], result["queued"],
@@ -124,12 +128,34 @@ async def process_message_safely(
         logger.error("Skipping malformed search request: %s", exc)
         return
 
+    task_id, lease_token = await claim_durable_task_from_message(message_value, WORKER_TYPE)
+    if task_id and not lease_token:
+        logger.debug("Skipping already-claimed durable discovery task %s", task_id)
+        return
+    heartbeat = start_durable_task_heartbeat(task_id, lease_token)
+    failed = False
+    cancelled = False
+
     try:
         await process_request(producer, discovery, request)
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
     except Exception as exc:
+        failed = True
         logger.error("[%s] Discovery failed: %s", request.job_id, exc, exc_info=True)
         # Reuse the shared failure path so the job row never stays running.
         await fail_job_from_message(WORKER_TYPE, message_value, f"discovery_error: {exc}")
+    finally:
+        await stop_durable_task_heartbeat(heartbeat)
+        if not cancelled:
+            await complete_job_task_from_message(
+                message_value,
+                worker_type=WORKER_TYPE,
+                failed=failed,
+                fail_reason="topic discovery failed" if failed else None,
+                lease_token=lease_token,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -218,8 +244,10 @@ async def main() -> None:
                 "Received message from topic '%s' (partition=%s, offset=%s)",
                 CONSUME_TOPIC, message.partition, message.offset,
             )
-            task = asyncio.create_task(
-                process_message_safely(producer, discovery, message.value)
+            task = health.track_task(
+                asyncio.create_task(
+                    process_message_safely(producer, discovery, message.value)
+                )
             )
             tasks.add(task)
             task.add_done_callback(_task_done)
