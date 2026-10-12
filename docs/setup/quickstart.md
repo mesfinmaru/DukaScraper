@@ -1,10 +1,29 @@
 # Quickstart
 
+## Prerequisites
+
+- Docker Engine or Docker Desktop with Docker Compose v2
+- Git
+- Node.js and npm only when running the UI outside Docker
+
 ## Start the stack
 
-```bash
-docker compose up -d
+From the repository root, run the script for your platform. It creates `.env` from `.env.example` if needed, builds the images, and starts the services.
+
+Windows PowerShell:
+
+```powershell
+.\scripts\setup\setup.ps1
 ```
+
+Linux, macOS, WSL, or Git Bash:
+
+```bash
+./scripts/setup/setup.sh
+```
+
+For manual startup, create `.env` from `.env.example`, then run `docker compose up -d --build`.
+Never commit `.env`; replace development credentials and configure production secrets before deployment.
 
 ## Wait for health
 
@@ -31,3 +50,27 @@ docker exec ollama ollama pull qwen2.5:14b
 Credentials:
 - pgAdmin: `admin@example.com` / `admin`
 - MinIO: `minioadmin` / `minioadmin`
+
+These are local development defaults only. Change them before exposing the stack to a network.
+
+## Run the UI separately
+
+From the repository root:
+
+```bash
+npm ci --prefix ui
+npm --prefix ui run dev -- --host 0.0.0.0
+```
+
+The Vite development server prints the local URL when ready.
+
+## Run tests
+
+Install the Python dependencies, then run the suite from the repository root:
+
+```bash
+python -m pip install -r requirements.txt
+python -m pytest tests/ -q
+```
+
+See [CONTRIBUTING.md](../../CONTRIBUTING.md) for lint, formatting, and UI build commands.

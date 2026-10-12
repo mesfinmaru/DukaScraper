@@ -125,6 +125,7 @@ export interface UserInfo {
   user_id: string
   username: string
   full_name: string
+  email?: string
   role: "admin" | "user"
   must_change_password: boolean
 }

@@ -92,7 +92,7 @@ export function HealthPill({ online }: { online: boolean | null }) {
       {messages.length > 0 && (
         <span
           className={cn(
-            "max-w-[260px] truncate text-[10px] font-semibold tracking-wide",
+            "hidden max-w-[260px] truncate text-[10px] font-semibold tracking-wide sm:inline",
             down ? "text-rose-600 health-label-down" : "text-amber-700 health-label-degraded",
           )}
         >

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { NavLink, Outlet, useLocation } from "react-router-dom"
 import {
   Activity,
@@ -128,6 +128,8 @@ export function Layout() {
   const location = useLocation()
   const { confirm, confirmDialog } = useConfirm()
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [accountOpen, setAccountOpen] = useState(false)
+  const accountRef = useRef<HTMLDivElement>(null)
   const [online, setOnline] = useState<boolean | null>(null)
 
   const signOut = async () => {
@@ -143,6 +145,22 @@ export function Layout() {
   useEffect(() => {
     setSidebarOpen(false)
   }, [location.pathname])
+
+  useEffect(() => {
+    if (!accountOpen) return
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (!accountRef.current?.contains(event.target as Node)) setAccountOpen(false)
+    }
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setAccountOpen(false)
+    }
+    document.addEventListener("pointerdown", closeOnOutsideClick)
+    document.addEventListener("keydown", closeOnEscape)
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick)
+      document.removeEventListener("keydown", closeOnEscape)
+    }
+  }, [accountOpen])
 
   useEffect(() => {
     let cancelled = false
@@ -189,8 +207,8 @@ export function Layout() {
         </div>
       )}
 
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex h-14 items-center gap-3 border-b border-slate-800/70 bg-black/90 px-4 backdrop-blur sm:px-6">
+      <div className="flex min-w-0 flex-1 flex-col pt-12 md:pt-0">
+        <header className="fixed inset-x-0 top-0 z-30 flex h-12 shrink-0 items-center gap-2 border-b border-slate-800/70 bg-black/90 px-3 backdrop-blur md:sticky md:inset-x-auto md:top-0 md:h-14 md:gap-3 md:px-6">
           <button
             type="button"
             aria-label="Open menu"
@@ -200,40 +218,67 @@ export function Layout() {
             <Menu className="h-5 w-5" />
           </button>
 
-          <div className="ml-auto flex items-center gap-3">
+          <div className="ml-auto flex min-w-0 items-center gap-2 sm:gap-3">
             <HealthPill online={online} />
             <ThemeToggle />
             <span className="hidden h-6 w-px bg-slate-800 sm:block" />
             {session && (
-              <>
-                <span
-                  className="inline-flex items-center gap-2 rounded-full border border-slate-800 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 shadow-sm"
-                  title={`Logged in as ${session.user.username} (${session.user.role})`}
-                >
-                  {session.user.role === "admin" ? (
-                    <ShieldCheck className="h-3.5 w-3.5 text-violet-500" />
-                  ) : (
-                    <UserRound className="h-3.5 w-3.5 text-indigo-500" />
-                  )}
-                  <span className="font-mono">{session.user.username}</span>
-                </span>
+              <div ref={accountRef} className="relative shrink-0">
                 <button
                   type="button"
-                  onClick={() => void signOut()}
-                  title="Sign out"
-                  aria-label="Sign out"
-                  className="btn-danger cursor-pointer rounded-full p-2"
+                  aria-haspopup="dialog"
+                  aria-expanded={accountOpen}
+                  aria-controls="account-popover"
+                  onClick={() => setAccountOpen((open) => !open)}
+                  title={`Account: ${session.user.full_name} (${session.user.username})`}
+                  className="inline-flex max-w-[min(50vw,220px)] cursor-pointer items-center gap-2 rounded-full border border-slate-800 bg-slate-950 px-2 py-2 text-xs font-medium text-slate-200 shadow-sm sm:px-3 sm:py-1.5"
                 >
-                  <LogOut className="h-3.5 w-3.5" />
+                  {session.user.role === "admin" ? (
+                    <>
+                      <UserRound className="h-4 w-4 shrink-0 text-indigo-500 sm:hidden" />
+                      <ShieldCheck className="hidden h-3.5 w-3.5 shrink-0 text-violet-500 sm:block" />
+                    </>
+                  ) : (
+                    <UserRound className="h-4 w-4 shrink-0 text-indigo-500 sm:h-3.5 sm:w-3.5" />
+                  )}
+                  <span className="hidden truncate font-mono sm:inline">{session.user.username}</span>
                 </button>
-              </>
+                {accountOpen && (
+                  <div
+                    id="account-popover"
+                    role="dialog"
+                    aria-label="Account details"
+                    className="absolute right-0 top-full z-50 mt-2 w-72 max-w-[calc(100vw-1.5rem)] rounded-lg border border-slate-700 bg-slate-950 p-4 text-slate-100 shadow-xl"
+                  >
+                    <div className="flex min-w-0 items-start gap-3">
+                      <UserRound className="mt-0.5 h-4 w-4 shrink-0 text-indigo-400" />
+                      <div className="min-w-0">
+                        <p className="break-words text-sm font-semibold">{session.user.full_name}</p>
+                        <p className="mt-0.5 truncate font-mono text-xs text-slate-400">@{session.user.username}</p>
+                      </div>
+                    </div>
+                    <dl className="mt-3 border-t border-slate-800 pt-3 text-xs">
+                      <dt className="text-slate-500">Email</dt>
+                      <dd className="mt-1 break-all text-slate-300">{session.user.email || "Not available"}</dd>
+                    </dl>
+                    <button
+                      type="button"
+                      onClick={() => void signOut()}
+                      className="btn-danger mt-4 w-full cursor-pointer justify-center rounded-md px-3 py-2 text-sm"
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                      Sign out
+                    </button>
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </header>
 
         <ConnectivityBanner />
 
-        <main className="mx-auto w-full max-w-7xl flex-1 px-3 py-4 sm:px-6 lg:px-7">
+        <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-5 sm:px-6 lg:px-7">
           <Outlet />
         </main>
       </div>

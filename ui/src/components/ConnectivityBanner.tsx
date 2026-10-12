@@ -29,15 +29,15 @@ export function ConnectivityBanner() {
   return (
     <div
       role="alert"
-      className="msg msg-warn connectivity-banner w-full items-center rounded-none border-x-0 border-t-0 px-4 py-2 text-xs sm:px-6"
+      className="msg msg-warn connectivity-banner grid w-full grid-cols-[auto_minmax(0,1fr)] items-center rounded-none border-x-0 border-t-0 px-4 py-2 text-xs sm:flex sm:px-6"
     >
       <Icon className="h-4 w-4 shrink-0" />
-      <span>{message}</span>
+      <span className="min-w-0">{message}</span>
       <button
         type="button"
         onClick={() => void retry()}
         disabled={retrying || state === "checking"}
-        className="ml-auto inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 font-medium transition disabled:cursor-not-allowed disabled:opacity-60"
+        className="col-start-2 ml-0 inline-flex justify-self-end whitespace-nowrap cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 font-medium transition disabled:cursor-not-allowed disabled:opacity-60 sm:ml-auto"
       >
         {retrying ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
