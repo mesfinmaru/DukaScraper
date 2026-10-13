@@ -38,6 +38,15 @@ from patchright.async_api import Page
 
 logger = logging.getLogger(__name__)
 
+# How long to keep watching the page after the login steps ran, before deciding
+# that a form still on screen was actually rejected. The submit click and the
+# server's redirect are a round trip apart; a verdict read at +0ms is a verdict
+# about timing, not about the login. Defined here, above PortalHandler, because
+# it is a default argument of one of its methods — a module-level name defined
+# further down the file is not bound yet when the class body executes.
+_LOGIN_FORM_CLEAR_GRACE_SECONDS: float = 12.0
+_LOGIN_FORM_CLEAR_POLL_SECONDS: float = 0.5
+
 # ---------------------------------------------------------------------------
 # Config discovery
 # ---------------------------------------------------------------------------
@@ -516,17 +525,93 @@ class PortalHandler:
         result = await handler.run(credentials)
     """
 
-    def __init__(self, page: Page, config: PortalConfig | None = None):
+    def __init__(
+        self,
+        page: Page,
+        config: PortalConfig | None = None,
+        ensure_turnstile_token: Any = None,
+    ):
         self.page = page
         self.config = config
         self.extracted_data: dict[str, Any] = {}
         self.navigation_log: list[str] = []
+        # Injected by the deep worker, which owns the Turnstile helpers. Every
+        # click step waits for the token through this: a form behind an unsolved
+        # widget is refused server-side (419 PAGE EXPIRED), and submitting it
+        # anyway produced a login that could never work (observed on
+        # scrapingcourse.com/login/cf-turnstile).
+        self._ensure_turnstile_token = ensure_turnstile_token
+
+    async def _gate_turnstile(self) -> None:
+        """Wait for an embedded Turnstile token before an interaction.
+
+        A no-op when the caller injected no gate or the page carries no widget.
+        Never raises: worse than a missing wait is losing the whole login flow
+        to a detector error.
+        """
+        if self._ensure_turnstile_token is None:
+            return
+        try:
+            await self._ensure_turnstile_token(self.page)
+        except Exception as exc:
+            logger.debug("Turnstile pre-submit gate failed: %s", exc)
 
     async def handle_interstitial(self) -> bool:
         """Handle HTTP interstitial if configured."""
         if self.config and not self.config.handle_http_interstitial:
             return False
         return await handle_http_interstitial(self.page)
+
+    async def _visible_password_field(self) -> bool:
+        """True when a password input is visible on the page.
+
+        The one site-independent signal that a login form is still what the
+        browser is looking at. A successful submit leaves the form behind (the
+        app navigates to its authenticated view), so a password field that
+        survives the steps means the post was rejected — even though every
+        selector matched and every click landed.
+
+        Live evidence: a depth-1 crawl of scrapingcourse.com ran the portal
+        login on /login, /login/csrf and /login/cf-turnstile at the same time.
+        Every step reported success, `login_successful` came back True, and the
+        stored "authenticated" page was the login form itself (173 chars of
+        "Authenticate to see products") — the rejected submits were invisible.
+        """
+        try:
+            fields = await self.page.query_selector_all("input[type='password']")
+        except Exception:
+            return False
+        for element in fields:
+            try:
+                if await element.is_visible():
+                    return True
+            except Exception:
+                continue
+        return False
+
+    async def _wait_for_login_form_to_clear(
+        self, timeout: float | None = None
+    ) -> bool:
+        """True when the form disappears within *timeout*; False when it stays.
+
+        Replaces the single immediate re-check that decided a submit had been
+        rejected. The click and the POST are not the same instant: the server's
+        redirect takes a round trip, and reading the DOM at +0ms read the form
+        that was about to be replaced. Waiting is what makes the verdict about
+        the login rather than about the timing. A server that really re-renders
+        the form still answers False — just after the grace period, not before
+        the request was even answered.
+        """
+        if timeout is None:
+            timeout = _LOGIN_FORM_CLEAR_GRACE_SECONDS
+        waited = 0.0
+        while True:
+            if not await self._visible_password_field():
+                return True
+            if waited >= timeout:
+                return False
+            await asyncio.sleep(_LOGIN_FORM_CLEAR_POLL_SECONDS)
+            waited += _LOGIN_FORM_CLEAR_POLL_SECONDS
 
     async def execute_login_steps(self, credentials: dict[str, str]) -> bool:
         """Execute the configured login steps."""
@@ -613,8 +698,29 @@ class PortalHandler:
 
         # Step 2: Execute login
         if credentials and self.config and self.config.login_steps:
+            # Whether a login form was on screen BEFORE the steps: the check
+            # below is only meaningful when there was one to leave behind.
+            _form_before = await self._visible_password_field()
             result["login_successful"] = await self.execute_login_steps(credentials)
-            if result["login_successful"]:
+            if (
+                result["login_successful"]
+                and _form_before
+                and not await self._wait_for_login_form_to_clear()
+            ):
+                # Steps ran, clicks landed, and the form is still there after a
+                # bounded grace period. The submit was refused server-side
+                # (stale CSRF/Turnstile token, or a sibling page's session in
+                # the same context). Reporting success here is what made a crawl
+                # store the login form as the authenticated page and skip the
+                # login retry that would have fixed it.
+                result["login_successful"] = False
+                result["login_error"] = "still on login form"
+                logger.warning(
+                    "Login steps completed for %s but the login form is still on "
+                    "the page — submit was rejected; treating the login as failed.",
+                    self.config.domain,
+                )
+            elif result["login_successful"]:
                 logger.info("Login completed successfully for %s.", self.config.domain)
             else:
                 logger.warning("Login may have failed for %s — continuing anyway.", self.config.domain)
@@ -655,6 +761,14 @@ class PortalHandler:
                 "please verify your identity",
                 "two-factor authentication required",
                 "2fa required",
+                # A rejected form post: the CSRF or Turnstile token never
+                # arrived, so the framework answered with its own error page.
+                # Without these, the flow reported a successful login and the
+                # error page was captured as the authenticated content.
+                "page expired",
+                "csrf token mismatch",
+                "token mismatch",
+                "session has expired",
             ]
             page_lower = (page_text or "").lower()
             for marker in _LOGIN_ERROR_MARKERS:
@@ -666,6 +780,10 @@ class PortalHandler:
                     )
                     result["login_error"] = marker
                     break
+            if result.get("login_error"):
+                # The steps ran, but the server answered with an error page.
+                # That is a failed login, whatever the clicks did.
+                result["login_successful"] = False
         except Exception:
             pass
 
@@ -707,6 +825,8 @@ class PortalHandler:
                 return False
 
             elif step.action == "click":
+                # Before anything is submitted: a token-less post is a 419.
+                await self._gate_turnstile()
                 element = await self.page.wait_for_selector(selector, timeout=10_000)
                 if element:
                     await element.click()

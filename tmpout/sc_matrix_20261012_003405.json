@@ -1,0 +1,111 @@
+{
+  "generated_at": "2026-10-12T00:33:56",
+  "elapsed_s": 910.4,
+  "cases": [
+    {
+      "name": "cloudflare-challenge",
+      "url": "https://www.scrapingcourse.com/cloudflare-challenge",
+      "note": "CF managed challenge (403)",
+      "job_id": "JOB1791753526061",
+      "job_status": "completed",
+      "crawl_log": [
+        "completed|browser_render|deep|1"
+      ],
+      "items": [
+        "ITEM1791753526048|deep|120|Cloudflare Challenge - ScrapingCourse.com||"
+      ],
+      "worker_type": "deep",
+      "character_count": "120",
+      "verdict": "FAIL",
+      "reasons": [
+        "raw_fetch_error:ValueError"
+      ]
+    },
+    {
+      "name": "antibot-challenge",
+      "url": "https://www.scrapingcourse.com/antibot-challenge",
+      "note": "CF managed challenge (403)",
+      "job_id": "JOB1791753526108",
+      "job_status": "running",
+      "crawl_log": [],
+      "items": [],
+      "verdict": "FAIL",
+      "reasons": [
+        "no_item_stored"
+      ]
+    },
+    {
+      "name": "login-cf-antibot",
+      "url": "https://www.scrapingcourse.com/login/cf-antibot",
+      "note": "CF managed challenge (403)",
+      "job_id": "JOB1791753526135",
+      "job_status": "completed",
+      "crawl_log": [
+        "completed|browser_render|deep|1"
+      ],
+      "items": [
+        "ITEM1791753526129|deep|262|Cloudflare Challenge to Learn Web Scraping -ScrapingCourse.com||"
+      ],
+      "worker_type": "deep",
+      "character_count": "262",
+      "verdict": "FAIL",
+      "reasons": [
+        "raw_fetch_error:ValueError"
+      ]
+    },
+    {
+      "name": "login-cf-turnstile",
+      "url": "https://www.scrapingcourse.com/login/cf-turnstile",
+      "note": "Turnstile-gated login -> dashboard",
+      "job_id": "JOB1791753526168",
+      "job_status": "completed",
+      "crawl_log": [
+        "completed|browser_render|deep|1"
+      ],
+      "items": [
+        "ITEM1791753526164|deep|440|Success Page - ScrapingCourse.com||"
+      ],
+      "worker_type": "deep",
+      "character_count": "440",
+      "verdict": "FAIL",
+      "reasons": [
+        "raw_fetch_error:ValueError"
+      ]
+    },
+    {
+      "name": "login-plain",
+      "url": "https://www.scrapingcourse.com/login",
+      "note": "plain login -> dashboard",
+      "job_id": "JOB1791753526191",
+      "job_status": "completed",
+      "crawl_log": [
+        "completed|browser_render|deep|1"
+      ],
+      "items": [
+        "ITEM1791753526186|deep|407|Success Page - ScrapingCourse.com||"
+      ],
+      "worker_type": "deep",
+      "character_count": "407",
+      "verdict": "FAIL",
+      "reasons": [
+        "raw_fetch_error:ValueError"
+      ]
+    },
+    {
+      "name": "login-csrf",
+      "url": "https://www.scrapingcourse.com/login/csrf",
+      "note": "CSRF + login -> dashboard",
+      "job_id": "JOB1791753526215",
+      "job_status": "failed",
+      "crawl_log": [
+        "failed|browser_render|deep|1",
+        "failed|all_sites_failed|worker|1"
+      ],
+      "items": [],
+      "verdict": "FAIL",
+      "reasons": [
+        "no_item_stored"
+      ]
+    }
+  ]
+}

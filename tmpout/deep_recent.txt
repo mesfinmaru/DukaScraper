@@ -1,0 +1,262 @@
+23:55:20 INFO [JOB1791762901908] Turnstile widget present without a token — Chromium cannot solve this gate, handing the page to Camoufox
+23:55:20 INFO [JOB1791762901908] Patchright unable to clear Cloudflare — trying Camoufox fallback
+23:55:20 INFO Camoufox geoip promoted on attempt 1: profile timezone America/New_York contradicts the egress IP's zone (Africa/Addis_Ababa)
+23:55:20 INFO [JOB1791762901908] 🦊 Camoufox fallback attempt 1/3 — os=windows screen=(1920, 1080) locale=en-US timezone=geoip
+23:55:20 INFO [JOB1791762901908] Camoufox slot acquired with 3195 MiB available
+23:55:32 INFO [JOB1791762901908] Camoufox cleared Cloudflare on attempt 1
+23:55:41 INFO [JOB1791762901908] Camoufox generic login submitted on a Turnstile-gated page
+23:55:43 INFO [JOB1791762901908] Login already completed inside Camoufox; using captured authenticated content
+23:57:03 INFO [JOB1791763011599] Turnstile widget present without a token — Chromium cannot solve this gate, handing the page to Camoufox
+23:57:03 INFO [JOB1791763011599] Patchright unable to clear Cloudflare — trying Camoufox fallback
+23:57:03 INFO Camoufox geoip promoted on attempt 1: profile timezone America/New_York contradicts the egress IP's zone (Africa/Addis_Ababa)
+23:57:03 INFO [JOB1791763011599] 🦊 Camoufox fallback attempt 1/3 — os=windows screen=(1920, 1080) locale=en-US timezone=geoip
+23:57:03 INFO [JOB1791763011599] Camoufox slot acquired with 3105 MiB available
+23:57:08 INFO [JOB1791763011599] Camoufox cleared Cloudflare on attempt 1
+23:57:23 INFO [JOB1791763011599] Camoufox generic login submitted on a Turnstile-gated page
+23:57:40 INFO [JOB1791763011599] Login already completed inside Camoufox; using captured authenticated content
+23:59:43 INFO [JOB1791763125150] cf_clearance present in Patchright cookie jar — re-navigating once before Camoufox fallback
+23:59:46 INFO [JOB1791763125150] Patchright unable to clear Cloudflare — trying Camoufox fallback
+23:59:47 INFO Camoufox geoip promoted on attempt 1: profile timezone America/New_York contradicts the egress IP's zone (Africa/Addis_Ababa)
+23:59:47 INFO [JOB1791763125150] 🦊 Camoufox fallback attempt 1/3 — os=windows screen=(1920, 1080) locale=en-US timezone=geoip
+23:59:47 INFO [JOB1791763125150] Camoufox slot acquired with 2150 MiB available
+23:59:47 INFO [JOB1791763125095] cf_clearance present in Patchright cookie jar — re-navigating once before Camoufox fallback
+23:59:48 INFO [JOB1791763125118] cf_clearance present in Patchright cookie jar — re-navigating once before Camoufox fallback
+23:59:50 INFO [JOB1791763125095] Patchright unable to clear Cloudflare — trying Camoufox fallback
+23:59:50 INFO Camoufox geoip promoted on attempt 1: profile timezone America/New_York contradicts the egress IP's zone (Africa/Addis_Ababa)
+23:59:50 INFO [JOB1791763125095] 🦊 Camoufox fallback attempt 1/3 — os=windows screen=(1920, 1080) locale=en-US timezone=geoip
+23:59:51 INFO [JOB1791763125118] Patchright unable to clear Cloudflare — trying Camoufox fallback
+23:59:51 INFO Camoufox geoip promoted on attempt 1: profile timezone America/New_York contradicts the egress IP's zone (Africa/Addis_Ababa)
+23:59:51 INFO [JOB1791763125118] 🦊 Camoufox fallback attempt 1/3 — os=windows screen=(1920, 1080) locale=en-US timezone=geoip
+00:00:11 INFO [JOB1791763125150] Camoufox cleared Cloudflare on attempt 1
+00:00:18 WARN [JOB1791763125150] Patchright re-nav still blocked — using Camoufox content
+00:00:19 INFO [JOB1791763125095] Camoufox slot acquired with 2156 MiB available
+00:00:19 INFO [JOB1791763125150] Patchright page is still on the interstitial, but cleared content was captured via Camoufox — using it without login.
+00:00:29 INFO [JOB1791763125095] Camoufox cleared Cloudflare on attempt 1
+00:00:35 WARN [JOB1791763125095] Patchright re-nav still blocked — using Camoufox content
+00:00:36 INFO [JOB1791763125118] Camoufox slot acquired with 2395 MiB available
+00:00:36 INFO [JOB1791763125095] Patchright page is still on the interstitial, but cleared content was captured via Camoufox — using it without login.
+00:00:45 INFO [JOB1791763125118] Camoufox cleared Cloudflare on attempt 1
+00:00:51 WARN [JOB1791763125118] Patchright re-nav still blocked — using Camoufox content
+00:00:52 INFO [JOB1791763125118] Patchright page is still on the interstitial, but cleared content was captured via Camoufox — using it without login.
+00:03:38 INFO Camoufox stealth fallback ready (/root/.cache/camoufox/browsers/official/156.0.1-beta.34-09effb44).
+00:03:38 INFO Camoufox geoip ready — browser timezone will follow the egress IP
+00:03:38 INFO Camoufox egress timezone: Africa/Addis_Ababa — profiles that contradict it will use geoip instead of their own clock.
+00:04:30 INFO Processing job JOB1791763469771 [en] depth=0/1 via browser for URL: https://www.scrapingcourse.com/?generic=2
+00:04:31 INFO [JOB1791763469771] Navigating to: https://www.scrapingcourse.com/?generic=2
+00:04:38 INFO [JOB1791763469771] 🔍 [after_dom_ready] url=https://www.scrapingcourse.com/?generic=2 title='Learn Web Scraping with Challenges & Test Sites - ScrapingCourse.com' html=881
+00:04:38 INFO [JOB1791763469771] Visible text appeared on page.
+00:04:40 INFO [JOB1791763469771] 🔍 [after_content_wait] url=https://www.scrapingcourse.com/?generic=2 title='Learn Web Scraping with Challenges & Test Sites - ScrapingCourse.com' html=
+00:04:40 INFO [JOB1791763469771] Auth gate skipped for https://www.scrapingcourse.com/?generic=2: camoufox_authenticated=False still_challenge=False credentials=True signup_ran=False a
+00:04:40 INFO [JOB1791763469771] 📊 Extraction results: html=8810 chars, rendered_text=1032 chars
+00:04:40 INFO [JOB1791763469771] 📊 First 500 chars of rendered_text: Scraping
+Course
+Test sites and challenges to learn web scraping
+
+Below is a list of demo Websites/Pages to scrape
+
+
+00:04:41 INFO [JOB1791763469771] Interaction: settled=True expand=0 frames=0 tables=0 pages=0 search=False
+00:04:41 INFO [JOB1791763469771] 📦 Browser returned: status=200, html=8810 chars, rendered=1032 chars
+00:04:41 INFO [JOB1791763469771] 📦 HTML first 800 chars: <!DOCTYPE html><html lang="en"><head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial
+00:04:41 INFO [JOB1791763469771] 📦 Rendered text first 500 chars: Scraping
+Course
+Test sites and challenges to learn web scraping
+
+Below is a list of demo Websites/Pages to scrape
+
+Eco
+00:04:41 INFO [JOB1791763469771] JS-rendered text (1032 chars) is richer than HTML extraction (962 chars) — using rendered text.
+00:04:42 INFO Processing job JOB1791763469771 [en] depth=1/1 via browser for URL: https://www.scrapingcourse.com/login
+00:04:42 INFO [JOB1791763469771] Recursive crawl queued 13 child pages (0 duplicates skipped)
+00:04:42 INFO Processing job JOB1791763469771 [en] depth=1/1 via browser for URL: https://www.scrapingcourse.com/login/cf-antibot
+00:04:42 INFO Processing job JOB1791763469771 [en] depth=1/1 via browser for URL: https://www.scrapingcourse.com/login/csrf
+00:04:42 INFO Processing job JOB1791763469771 [en] depth=1/1 via browser for URL: https://www.scrapingcourse.com/login/cf-turnstile
+00:04:42 INFO [JOB1791763469771] Task settled in 0.01s
+00:04:42 INFO [JOB1791763469771] Navigating to: https://www.scrapingcourse.com/login
+00:04:42 INFO [JOB1791763469771] Navigating to: https://www.scrapingcourse.com/login/cf-antibot
+00:04:42 INFO [JOB1791763469771] Navigating to: https://www.scrapingcourse.com/login/csrf
+00:04:42 INFO [JOB1791763469771] Navigating to: https://www.scrapingcourse.com/login/cf-turnstile
+00:04:46 INFO [JOB1791763469771] 🔍 [after_dom_ready] url=https://www.scrapingcourse.com/login/cf-antibot title='Just a moment...' html=28767 chars rendered=270 chars
+00:04:46 INFO [JOB1791763469771] Cloudflare challenge detected — running solver …
+00:04:47 INFO [JOB1791763469771] 🔍 [after_dom_ready] url=https://www.scrapingcourse.com/login title='Login Challenge to Learn Web Scraping - ScrapingCourse.com' html=7397 chars rendere
+00:04:47 INFO [JOB1791763469771] Visible text appeared on page.
+00:04:48 INFO [JOB1791763469771] 🔍 [after_dom_ready] url=https://www.scrapingcourse.com/login/cf-turnstile title='Cloudflare Login Challenge to Learn Web Scraping - ScrapingCourse.com'
+00:04:48 INFO [JOB1791763469771] Visible text appeared on page.
+00:04:49 INFO [JOB1791763469771] 🔍 [after_content_wait] url=https://www.scrapingcourse.com/login title='Login Challenge to Learn Web Scraping - ScrapingCourse.com' html=7397 chars rend
+00:04:49 INFO [JOB1791763469771] 🔍 [after_dom_ready] url=https://www.scrapingcourse.com/login/csrf title='Login with CSRF Challenge to Learn Web Scraping-ScrapingCourse.com' html=7573 
+00:04:49 INFO [JOB1791763469771] Visible text appeared on page.
+00:04:50 INFO [JOB1791763469771] 🔍 [after_content_wait] url=https://www.scrapingcourse.com/login/cf-turnstile title='Cloudflare Login Challenge to Learn Web Scraping - ScrapingCourse.c
+00:04:50 INFO [JOB1791763469771] Turnstile widget present without a token — Chromium cannot solve this gate, handing the page to Camoufox
+00:04:50 INFO [JOB1791763469771] Patchright unable to clear Cloudflare — trying Camoufox fallback
+00:04:50 INFO Camoufox geoip promoted on attempt 1: profile timezone America/New_York contradicts the egress IP's zone (Africa/Addis_Ababa)
+00:04:50 INFO [JOB1791763469771] 🦊 Camoufox fallback attempt 1/3 — os=windows screen=(1920, 1080) locale=en-US timezone=geoip
+00:04:50 INFO [JOB1791763469771] Camoufox slot acquired with 2915 MiB available
+00:04:50 INFO Processing job JOB1791763469771 [en] depth=1/1 via browser for URL: https://www.scrapingcourse.com/
+00:04:51 INFO [JOB1791763469771] Navigating to: https://www.scrapingcourse.com/
+00:04:52 INFO [JOB1791763469771] 🔍 [after_content_wait] url=https://www.scrapingcourse.com/login/csrf title='Login with CSRF Challenge to Learn Web Scraping-ScrapingCourse.com' html=75
+00:04:58 INFO [JOB1791763469771] 🔍 [after_dom_ready] url=https://www.scrapingcourse.com/ title='Learn Web Scraping with Challenges & Test Sites - ScrapingCourse.com' html=8810 chars re
+00:04:58 INFO [JOB1791763469771] Visible text appeared on page.
+00:05:00 INFO [JOB1791763469771] 🔍 [after_content_wait] url=https://www.scrapingcourse.com/ title='Learn Web Scraping with Challenges & Test Sites - ScrapingCourse.com' html=8810 chars
+00:05:00 INFO [JOB1791763469771] Auth gate skipped for https://www.scrapingcourse.com/: camoufox_authenticated=False still_challenge=False credentials=True signup_ran=False auth_page=F
+00:05:00 INFO [JOB1791763469771] 📊 Extraction results: html=8810 chars, rendered_text=1032 chars
+00:05:00 INFO [JOB1791763469771] 📊 First 500 chars of rendered_text: Scraping
+Course
+Test sites and challenges to learn web scraping
+
+Below is a list of demo Websites/Pages to scrape
+
+
+00:05:01 INFO [JOB1791763469771] Interaction: settled=True expand=0 frames=0 tables=0 pages=0 search=False
+00:05:01 INFO [JOB1791763469771] 📦 Browser returned: status=200, html=8810 chars, rendered=1032 chars
+00:05:01 INFO [JOB1791763469771] 📦 HTML first 800 chars: <!DOCTYPE html><html lang="en"><head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial
+00:05:01 INFO [JOB1791763469771] 📦 Rendered text first 500 chars: Scraping
+Course
+Test sites and challenges to learn web scraping
+
+Below is a list of demo Websites/Pages to scrape
+
+Eco
+00:05:01 INFO [JOB1791763469771] JS-rendered text (1032 chars) is richer than HTML extraction (962 chars) — using rendered text.
+00:05:01 INFO [JOB1791763469771] Dedup hit (content_exact) for https://www.scrapingcourse.com/ -> duplicate of ITEM1791763469757
+00:05:01 INFO [JOB1791763469771] Task settled in 0.02s
+00:05:01 INFO Processing job JOB1791763469771 [en] depth=1/1 via browser for URL: https://www.scrapingcourse.com/javascript-rendering
+00:05:01 INFO [JOB1791763469771] 🔍 [post_login] url=https://www.scrapingcourse.com/dashboard title='Success Page - ScrapingCourse.com' html=13198 chars rendered=407 chars
+00:05:01 INFO [JOB1791763469771] 📊 Extraction results: html=13198 chars, rendered_text=407 chars
+00:05:01 INFO [JOB1791763469771] 📊 First 500 chars of rendered_text: Scraping
+Course
+Welcome, Scraper! Logout
+Login Challenge
+Challenge
+
+Authentication Protected Data
+
+Chaz Kangeroo Ho
+00:05:02 INFO [JOB1791763469771] Navigating to: https://www.scrapingcourse.com/javascript-rendering
+00:05:02 INFO [JOB1791763469771] 🔍 [post_login] url=https://www.scrapingcourse.com/dashboard title='Success Page - ScrapingCourse.com' html=13198 chars rendered=407 chars
+00:05:02 INFO [JOB1791763469771] 📊 Extraction results: html=13198 chars, rendered_text=407 chars
+00:05:02 INFO [JOB1791763469771] 📊 First 500 chars of rendered_text: Scraping
+Course
+Welcome, Scraper! Logout
+Login Challenge
+Challenge
+
+Authentication Protected Data
+
+Chaz Kangeroo Ho
+00:05:02 INFO [JOB1791763469771] Interaction: settled=True expand=0 frames=0 tables=0 pages=0 search=False
+00:05:02 INFO [JOB1791763469771] 📦 Browser returned: status=200, html=13198 chars, rendered=407 chars
+00:05:02 INFO [JOB1791763469771] 📦 HTML first 800 chars: <!DOCTYPE html><html lang="en"><head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial
+00:05:02 INFO [JOB1791763469771] 📦 Rendered text first 500 chars: Scraping
+Course
+Welcome, Scraper! Logout
+Login Challenge
+Challenge
+
+Authentication Protected Data
+
+Chaz Kangeroo Hoodi
+00:05:02 INFO [JOB1791763469771] JS-rendered text (407 chars) is richer than HTML extraction (360 chars) — using rendered text.
+00:05:03 INFO [JOB1791763469771] Task settled in 0.00s
+00:05:03 INFO Processing job JOB1791763469771 [en] depth=1/1 via browser for URL: https://www.scrapingcourse.com/cloudflare-challenge
+00:05:03 INFO [JOB1791763469771] Navigating to: https://www.scrapingcourse.com/cloudflare-challenge
+00:05:03 INFO [JOB1791763469771] Interaction: settled=True expand=0 frames=0 tables=0 pages=0 search=False
+00:05:03 INFO [JOB1791763469771] 📦 Browser returned: status=200, html=13198 chars, rendered=407 chars
+00:05:03 INFO [JOB1791763469771] 📦 HTML first 800 chars: <!DOCTYPE html><html lang="en"><head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial
+00:05:03 INFO [JOB1791763469771] 📦 Rendered text first 500 chars: Scraping
+Course
+Welcome, Scraper! Logout
+Login Challenge
+Challenge
+
+Authentication Protected Data
+
+Chaz Kangeroo Hoodi
+00:05:03 INFO [JOB1791763469771] JS-rendered text (407 chars) is richer than HTML extraction (360 chars) — using rendered text.
+00:05:03 INFO [JOB1791763469771] Dedup hit (content_exact) for https://www.scrapingcourse.com/login/csrf -> duplicate of ITEM1791763482046
+00:05:03 INFO [JOB1791763469771] Task settled in 0.01s
+00:05:03 INFO Processing job JOB1791763469771 [en] depth=1/1 via browser for URL: https://www.scrapingcourse.com/antibot-challenge
+00:05:04 INFO [JOB1791763469771] Navigating to: https://www.scrapingcourse.com/antibot-challenge
+00:05:08 INFO [JOB1791763469771] 🔍 [after_dom_ready] url=https://www.scrapingcourse.com/cloudflare-challenge title='Just a moment...' html=28971 chars rendered=270 chars
+00:05:08 INFO [JOB1791763469771] Cloudflare challenge detected — running solver …
+00:05:08 INFO [JOB1791763469771] 🔍 [after_dom_ready] url=https://www.scrapingcourse.com/javascript-rendering title='JS Rendering Challenge to Learn Web Scraping - ScrapingCourse.com' h
+00:05:09 INFO [JOB1791763469771] Visible text appeared on page.
+00:05:09 INFO [JOB1791763469771] 🔍 [after_dom_ready] url=https://www.scrapingcourse.com/antibot-challenge title='Just a moment...' html=28962 chars rendered=270 chars
+00:05:09 INFO [JOB1791763469771] Cloudflare challenge detected — running solver …
+00:05:09 INFO [JOB1791763469771] Camoufox cleared Cloudflare on attempt 1
+00:05:11 INFO [JOB1791763469771] 🔍 [after_content_wait] url=https://www.scrapingcourse.com/javascript-rendering title='JS Rendering Challenge to Learn Web Scraping - ScrapingCourse.com
+00:05:11 INFO [JOB1791763469771] Auth gate skipped for https://www.scrapingcourse.com/javascript-rendering: camoufox_authenticated=False still_challenge=False credentials=True signup_r
+00:05:11 INFO [JOB1791763469771] 📊 Extraction results: html=28141 chars, rendered_text=383 chars
+00:05:11 INFO [JOB1791763469771] 📊 First 500 chars of rendered_text: Scraping
+Course
+JS Rendering
+Challenge
+
+Enable JavaScript to see products
+
+Chaz Kangeroo Hoodie
+$52
+Teton Pullover 
+00:05:12 INFO [JOB1791763469771] Interaction: settled=True expand=0 frames=0 tables=0 pages=0 search=False
+00:05:12 INFO [JOB1791763469771] 📦 Browser returned: status=200, html=28141 chars, rendered=383 chars
+00:05:12 INFO [JOB1791763469771] 📦 HTML first 800 chars: <!DOCTYPE html><html lang="en"><head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial
+00:05:12 INFO [JOB1791763469771] 📦 Rendered text first 500 chars: Scraping
+Course
+JS Rendering
+Challenge
+
+Enable JavaScript to see products
+
+Chaz Kangeroo Hoodie
+$52
+Teton Pullover Hoo
+00:05:12 INFO [JOB1791763469771] JS-rendered text (383 chars) is richer than HTML extraction (341 chars) — using rendered text.
+00:05:12 INFO [JOB1791763469771] Task settled in 0.00s
+00:05:20 INFO [JOB1791763469771] Camoufox generic login submitted after this browser cleared the challenge
+00:05:25 INFO [JOB1791763469771] Challenge still present after solver — waiting for auto-resolve
+00:07:26 WARN [JOB1791763469771] Camoufox attempt 1 exceeded 120s cap — moving to next attempt
+00:07:26 INFO [JOB1791763469771] 🦊 Camoufox fallback attempt 2/3 — os=macos screen=(2560, 1440) locale=en-GB timezone=geoip
+00:07:26 INFO [JOB1791763469771] Verification passed but redirect never fired — forcing reload
+00:07:26 INFO [JOB1791763469771] Camoufox slot acquired with 2761 MiB available
+00:07:29 INFO [JOB1791763469771] Challenge did not auto-resolve within patience budget
+00:07:29 INFO [JOB1791763469771] Visible text appeared on page.
+00:07:31 INFO [JOB1791763469771] 🔍 [after_content_wait] url=https://www.scrapingcourse.com/login/cf-antibot title='Just a moment...' html=29023 chars rendered=270 chars
+00:07:31 INFO [JOB1791763469771] cf_clearance present in Patchright cookie jar — re-navigating once before Camoufox fallback
+00:07:31 INFO [JOB1791763469771] Challenge still present after solver — waiting for auto-resolve
+00:07:34 INFO [JOB1791763469771] Patchright unable to clear Cloudflare — trying Camoufox fallback
+00:07:34 INFO Camoufox geoip promoted on attempt 1: profile timezone America/New_York contradicts the egress IP's zone (Africa/Addis_Ababa)
+00:07:34 INFO [JOB1791763469771] 🦊 Camoufox fallback attempt 1/3 — os=windows screen=(1920, 1080) locale=en-US timezone=geoip
+00:07:34 INFO [JOB1791763469771] Verification passed but redirect never fired — forcing reload
+00:07:44 INFO [JOB1791763469771] Challenge still present after solver — waiting for auto-resolve
+00:07:47 INFO [JOB1791763469771] Verification passed but redirect never fired — forcing reload
+00:07:49 INFO [JOB1791763469771] Challenge did not auto-resolve within patience budget
+00:07:49 INFO [JOB1791763469771] Visible text appeared on page.
+00:07:51 INFO [JOB1791763469771] 🔍 [after_content_wait] url=https://www.scrapingcourse.com/antibot-challenge title='Just a moment...' html=29026 chars rendered=270 chars
+00:07:51 INFO [JOB1791763469771] cf_clearance present in Patchright cookie jar — re-navigating once before Camoufox fallback
+00:07:54 INFO [JOB1791763469771] Patchright unable to clear Cloudflare — trying Camoufox fallback
+00:07:54 INFO Camoufox geoip promoted on attempt 1: profile timezone America/New_York contradicts the egress IP's zone (Africa/Addis_Ababa)
+00:07:54 INFO [JOB1791763469771] 🦊 Camoufox fallback attempt 1/3 — os=windows screen=(1920, 1080) locale=en-US timezone=geoip
+00:08:01 INFO [JOB1791763469771] Challenge did not auto-resolve within patience budget
+00:08:01 INFO [JOB1791763469771] Visible text appeared on page.
+00:08:03 INFO [JOB1791763469771] 🔍 [after_content_wait] url=https://www.scrapingcourse.com/cloudflare-challenge title='Just a moment...' html=29035 chars rendered=270 chars
+00:08:03 INFO [JOB1791763469771] cf_clearance present in Patchright cookie jar — re-navigating once before Camoufox fallback
+00:08:06 INFO [JOB1791763469771] Patchright unable to clear Cloudflare — trying Camoufox fallback
+00:08:06 INFO Camoufox geoip promoted on attempt 1: profile timezone America/New_York contradicts the egress IP's zone (Africa/Addis_Ababa)
+00:08:06 INFO [JOB1791763469771] 🦊 Camoufox fallback attempt 1/3 — os=windows screen=(1920, 1080) locale=en-US timezone=geoip
+00:13:27 ERRO [JOB1791763469771] Deep worker page budget exceeded (480s) — site abandoned (url=https://www.scrapingcourse.com/login/cf-antibot)
+00:13:27 ERRO [JOB1791763469771] Deep worker page budget exceeded (480s) — site abandoned (url=https://www.scrapingcourse.com/antibot-challenge)
+00:13:27 ERRO [JOB1791763469771] Deep worker page budget exceeded (480s) — site abandoned (url=https://www.scrapingcourse.com/cloudflare-challenge)
+00:13:27 INFO [JOB1791763469771] Task settled in 0.06s
+00:13:27 INFO [JOB1791763469771] Task settled in 0.06s
+00:13:27 INFO [JOB1791763469771] Task settled in 0.02s
+00:13:30 ERRO [JOB1791763469771] Deep worker page budget exceeded (480s) — site abandoned (url=https://www.scrapingcourse.com/login/cf-turnstile)
+00:13:30 INFO [JOB1791763469771] Task settled in 0.04s

@@ -18,6 +18,7 @@ class _FakeConnection:
         self.executed = []
         self.fetch_rows = []
         self.fetch_responses = []
+        self.queries_via_fetchrow_params = []
 
     def transaction(self):
         return self
@@ -30,6 +31,7 @@ class _FakeConnection:
 
     async def fetchrow(self, query, *params):
         self.queries.append(query)
+        self.queries_via_fetchrow_params.append(params)
         return next(self.rows)
 
     async def execute(self, query, *params):
@@ -148,6 +150,78 @@ async def test_durable_task_insert_increments_job_once(monkeypatch):
     assert "ON CONFLICT DO NOTHING" in connection.queries[0]
     assert "active_tasks = active_tasks + $2" in connection.executed[0][0]
     assert connection.executed[0][1] == ("JOB00000001", 1)
+
+
+@pytest.mark.asyncio
+async def test_durable_task_lookup_is_cast_and_scoped_to_the_worker():
+    """The dedupe lookup must be preparable and must not adopt another worker's task.
+
+    Even with identical arguments this statement failed to prepare:
+    `AmbiguousParameterError: could not determine data type of parameter $2`,
+    because `$2 IS NOT NULL` gives asyncpg no type to infer. It is only reached
+    when the INSERT hit the dedupe index — i.e. on every *second* task for the
+    same key, which is exactly what an escalation is. Measured on a depth-1
+    crawl of scrapingcourse.com: two challenge pages were dropped entirely.
+    """
+    task_id = "4a1c2f60-d1bb-4f9c-80ae-2e1d8ca82ad3"
+    connection = _FakeConnection([None, {"task_id": task_id}])
+    client = PostgreSQLClient()
+    client.system_pool = SimpleNamespace(acquire=lambda: _acquire(connection))
+
+    result = await client.create_durable_job_task(
+        task_id=task_id,
+        job_id="JOB00000001",
+        topic="crawl.requests",
+        worker_type="deep",
+        payload={"job_id": "JOB00000001"},
+        dedupe_key="child:JOB00000001:crawl.requests:deep:https://x.test/a",
+    )
+
+    assert result == (task_id, False)
+    fallback = connection.queries[1]
+    assert "$2::text IS NOT NULL" in fallback
+    assert "dedupe_key = $2::text" in fallback
+    assert "worker_type = $4::varchar" in fallback
+    assert connection.queries_via_fetchrow_params[1][3] == "deep"
+
+
+@pytest.mark.asyncio
+async def test_child_dedupe_key_separates_workers(monkeypatch):
+    """A child URL's task key must name the worker that owns the task.
+
+    Without the worker in the key, escalating a discovered 403 page re-used the
+    key of the surface task it was derived from, so the deep task was rejected
+    as a duplicate and the page never reached the browser.
+    """
+    from app.services import job_task_queue
+
+    captured: dict[str, object] = {}
+
+    async def _create_task(**kwargs):
+        captured.update(kwargs)
+        return kwargs["task_id"], False
+
+    request = SimpleNamespace(
+        task_id="11111111-1111-1111-1111-111111111111",
+        parent_task_id="22222222-2222-2222-2222-222222222222",
+        job_id="JOB00000001",
+        item_id="ITEM1",
+        url="https://www.scrapingcourse.com/cloudflare-challenge",
+        model_dump_json=lambda: json.dumps({
+            "job_id": "JOB00000001",
+            "url": "https://www.scrapingcourse.com/cloudflare-challenge",
+        }),
+    )
+    monkeypatch.setattr(job_task_queue.pg_client, "create_durable_job_task", _create_task)
+
+    await job_task_queue.enqueue_job_task(
+        None, "crawl.requests", request, worker_type="deep"
+    )
+
+    key = captured["dedupe_key"]
+    assert key.endswith("/cloudflare-challenge")
+    assert ":deep:" in key
+    assert captured["worker_type"] == "deep"
 
 
 @pytest.mark.asyncio

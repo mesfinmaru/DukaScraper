@@ -300,7 +300,13 @@ async def parse_message(crawl_result: CrawlResult) -> tuple[str, dict[str, Any]]
     """
     source_html = crawl_result.html or ""
     start_time = asyncio.get_running_loop().time()
-    requested_language = (crawl_result.language or "unknown").lower()
+    # "unknown" is not a language request: workers that substituted it for an
+    # unset job field made filter_language reject the page as
+    # `unsupported_language`, so a crawl with no language selected discarded
+    # every page it fetched. Default to "all" (no request) instead.
+    requested_language = (crawl_result.language or "all").strip().lower()
+    if requested_language in {"", "unknown", "auto", "any"}:
+        requested_language = "all"
     # Non-HTML payloads (pdf/docx text, audio transcripts) arrive as plain prose,
     # not markup. The HTML cleaner's minimum-paragraph-length filter throws away
     # short transcripts wholesale, so bypass it for those kinds.

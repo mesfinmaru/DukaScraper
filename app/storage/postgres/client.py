@@ -1120,14 +1120,32 @@ class PostgreSQLClient:
                         1 if increment_active_tasks else 0,
                     )
                     return str(row["task_id"]), True
+                # The parameters are cast explicitly, and the dedupe lookup
+                # matches the worker type as well as the key. Without the casts
+                # asyncpg cannot infer $2 from `$2 IS NOT NULL` and the whole
+                # statement fails to prepare with
+                # `AmbiguousParameterError: could not determine data type of
+                # parameter $2` — which is not a harmless read: it is only
+                # reached when the INSERT hit the dedupe index, so every *second*
+                # task for the same key crashed its caller. Measured on a
+                # depth-1 crawl of scrapingcourse.com: escalating a discovered
+                # 403 page re-used the surface task's key
+                # (`child:<job>:<topic>:<url>`), the INSERT conflicted, this
+                # SELECT raised, and the two Cloudflare challenge pages were
+                # dropped entirely — no crawl_log row, no item, no escalation.
+                # Matching worker_type keeps a deep task from silently adopting
+                # a surface task's id (which the deep worker could never claim).
                 existing = await conn.fetchrow(
                     """SELECT task_id FROM job_tasks
                         WHERE task_id = $1::uuid
-                           OR ($2 IS NOT NULL AND job_id = $3 AND dedupe_key = $2)
+                           OR ($2::text IS NOT NULL AND job_id = $3
+                               AND dedupe_key = $2::text
+                               AND worker_type = $4::varchar)
                         LIMIT 1""",
                     task_id,
                     dedupe_key,
                     job_id,
+                    worker_type,
                 )
                 if not existing:
                     raise RuntimeError(f"Could not persist or resolve durable task {task_id}")
@@ -1824,35 +1842,63 @@ class PostgreSQLClient:
         entities: list[str] | None = None,
         analysis_source: str = "llm",
         llm_model: str = "",
-    ) -> str:
-        """Insert or update the alert for ``item_id`` and return its alert_id.
+    ) -> dict | None:
+        """Insert or update the threat alert for a **site** (``url``).
 
-        Idempotent on ``item_id``. Kafka at-least-once delivery means the same
-        item can be analysed more than once, and a plain INSERT would raise a
-        duplicate-key error and lose the *update* — so a re-analysis that raises
-        severity would never be reflected.
+        One card per site, not one per item. The same page crawled by two
+        different jobs (an operator's own crawl and a user's) is the same
+        finding, and keying on ``item_id`` gave the administrator two identical
+        cards — plus two emails — for it. Keying on ``url`` makes the second
+        sighting *the same card*: its evidence is refreshed, its occurrence
+        counter climbs, and its read markers are cleared so it reads as unread
+        again instead of arriving as a duplicate.
+
+        Two different things must not be confused, so they are treated
+        differently:
+
+        * **the same item analysed again** (Kafka redelivery, a queue retry, a
+          second pass after a fallback label) — the row is merely refreshed.
+          The occurrence count and read state are untouched, because the
+          operator has already seen exactly this finding.
+        * **a different item on the same URL** (another job found it too) — the
+          occurrence count increases, ``last_occurrence_at`` moves, and every
+          read marker is cleared: that is a new sighting of the site and it has
+          to surface as unread.
+
+        Returns ``{alert_id, created, previous_severity, job_linked,
+        occurrence_count}``. ``created`` is True only for the first row this
+        site ever produced; ``job_linked`` is True only when *this* job had not
+        raised the alert before, which is what tells the caller a finding is
+        new to the job that just produced it.
         """
         if not self.system_pool:
             await self.connect()
         import json as _json
 
+        # A missing URL cannot be a site key: every URL-less alert would
+        # collapse onto one card. Fall back to the item so the row stays unique
+        # (the pathological case is still one card per finding).
+        alert_url = (url or "").strip() or f"item:{item_id}"
+
         async with self.system_pool.acquire() as conn:
             row = await conn.fetchrow(
-                # `previous` reads the pre-upsert severity from the same snapshot
+                # `previous` reads the pre-upsert state from the same snapshot
                 # the DO UPDATE sees, so the caller can tell a first-time
-                # finding from a re-analysis that only re-labelled the same item.
-                # Without it every Kafka redelivery looks like a new alert and
-                # the owner is emailed again for a finding they already have.
+                # finding from a re-analysis that only re-labelled the same item
+                # or a sighting by a different job.
                 """WITH previous AS (
-                       SELECT severity FROM alerts WHERE item_id = $2
+                       SELECT alert_id, severity, item_id
+                         FROM alerts
+                        WHERE alert_type = 'threat' AND url = $3
                    ), upserted AS (
                        INSERT INTO alerts
                              (alert_type, job_id, item_id, url, title, category, severity, language,
-                              summary, entities, analysis_source, llm_model)
-                       VALUES ('threat',$1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11)
-                      ON CONFLICT (item_id) DO UPDATE SET
+                              summary, entities, analysis_source, llm_model,
+                              occurrence_count, last_occurrence_at)
+                       VALUES ('threat',$1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11, 1, NOW())
+                      ON CONFLICT (url) WHERE alert_type = 'threat' DO UPDATE SET
                           job_id = EXCLUDED.job_id,
-                          url = EXCLUDED.url,
+                          item_id = EXCLUDED.item_id,
                           title = EXCLUDED.title,
                           category = EXCLUDED.category,
                           severity = EXCLUDED.severity,
@@ -1860,19 +1906,76 @@ class PostgreSQLClient:
                           summary = EXCLUDED.summary,
                           entities = EXCLUDED.entities,
                           analysis_source = EXCLUDED.analysis_source,
-                          llm_model = EXCLUDED.llm_model
-                      RETURNING alert_id, (xmax = 0) AS created
+                          llm_model = EXCLUDED.llm_model,
+                          occurrence_count = alerts.occurrence_count
+                              + CASE WHEN alerts.item_id IS DISTINCT FROM EXCLUDED.item_id
+                                     THEN 1 ELSE 0 END,
+                          last_occurrence_at = CASE
+                              WHEN alerts.item_id IS DISTINCT FROM EXCLUDED.item_id
+                              THEN NOW() ELSE alerts.last_occurrence_at END
+                      -- RETURNING yields the row as it is *after* the update,
+                      -- so the counter comes back from the statement itself.
+                      -- Reading it back with a subquery against `alerts`
+                      -- silently returned the pre-update value from this
+                      -- statement's own snapshot, leaving every caller one
+                      -- sighting behind (found live: 1, 2, 2 where the row held
+                      -- 1, 2, 3).
+                      RETURNING alert_id, (xmax = 0) AS created, occurrence_count
+                   ), cleared AS (
+                       -- A new sighting of the site is unread again for every
+                       -- operator who had already triaged the earlier one.
+                       DELETE FROM alert_reads ar
+                        WHERE ar.alert_id IN (SELECT alert_id FROM upserted)
+                          AND EXISTS (SELECT 1 FROM previous p
+                                       WHERE p.alert_id = ar.alert_id
+                                         AND p.item_id IS DISTINCT FROM $2)
+                      RETURNING ar.alert_id
+                   ), linked AS (
+                       -- Every job that has raised this alert keeps seeing it,
+                       -- even though `job_id` above tracks the newest one.
+                       INSERT INTO alert_jobs (alert_id, job_id)
+                       SELECT u.alert_id, $1 FROM upserted u
+                       ON CONFLICT (alert_id, job_id) DO NOTHING
+                      RETURNING alert_id
                    )
                    SELECT upserted.alert_id,
                           upserted.created,
-                          previous.severity AS previous_severity
+                          upserted.occurrence_count,
+                          previous.severity AS previous_severity,
+                          (SELECT count(*) FROM linked) AS job_linked
                      FROM upserted
-                     LEFT JOIN previous ON TRUE""",
-                job_id, item_id, url, title or "", category or "", int(severity),
+                     LEFT JOIN previous ON previous.alert_id = upserted.alert_id""",
+                job_id, item_id, alert_url, title or "", category or "", int(severity),
                 language or "", summary or "", _json.dumps(entities or [], ensure_ascii=False),
                 analysis_source or "llm", llm_model or "",
             )
         return dict(row) if row else None
+
+    async def alert_raised_by_job(self, alert_id: str, job_id: str) -> bool:
+        """True when *job_id* is one of the jobs that raised this alert.
+
+        A threat card is shared by every job that found it, so the single
+        ``alerts.job_id`` column (which tracks the newest sighting) cannot
+        answer "did this job raise this alert?". The email path needs that
+        answer before it notifies, otherwise a card that another job refreshed
+        first would refuse to notify the job that actually produced the finding.
+        ``alerts.job_id`` is still checked as a fallback so an alert written
+        before ``alert_jobs`` existed is not stranded.
+        """
+        if not self.system_pool:
+            await self.connect()
+        async with self.system_pool.acquire() as conn:
+            return bool(await conn.fetchval(
+                """SELECT EXISTS (
+                           SELECT 1 FROM alert_jobs aj
+                            WHERE aj.alert_id = $1 AND aj.job_id = $2
+                       )
+                       OR EXISTS (
+                           SELECT 1 FROM alerts a
+                            WHERE a.alert_id = $1 AND a.job_id = $2
+                       )""",
+                alert_id, job_id,
+            ))
 
     async def upsert_system_alert(
         self,
@@ -2033,7 +2136,16 @@ class PostgreSQLClient:
         """
         if job_ids is None:
             return "", ()
-        return f" AND a.alert_type = 'threat' AND a.job_id = ANY(${start_index}::text[])", (sorted(job_ids),)
+        # Threat visibility is per *raising job*, not per ``alerts.job_id``.
+        # A threat card is shared by every job that found the site, and
+        # ``job_id`` only tracks the newest of them, so scoping on it alone made
+        # an alert vanish from the feed of the job that first raised it.
+        return (
+            " AND a.alert_type = 'threat' AND EXISTS ("
+            f"SELECT 1 FROM alert_jobs aj WHERE aj.alert_id = a.alert_id"
+            f" AND aj.job_id = ANY(${start_index}::text[]))",
+            (sorted(job_ids),),
+        )
 
     async def count_unread_alerts(
         self, *, user_id: str, job_ids: set[str] | None
@@ -2643,13 +2755,20 @@ class PostgreSQLClient:
                 item_count,
             )
 
-    async def update_export_status(self, export_id: str, status: str, file_size_mb: float | None = None):
+    async def update_export_status(
+        self, export_id: str, status: str, file_size_mb: float | None = None, reason: str = ""
+    ):
         """Update export status and optional file size.
 
         A transition into ``failed`` also raises an admin-only system alert:
         an export that dies mid-batch is a platform incident (usually MinIO or
         disk), not a content problem, and the only visible symptom otherwise is
         an export row that quietly stops progressing.
+
+        ``reason`` is the exporter's own failure text and is hashed into the
+        incident's grouping key (never shown on the card, which names the
+        export) so one outage counts up on one card instead of opening a fresh
+        duplicate per failed export — see ``export_failure_signature``.
         """
         if not self.system_pool:
             raise RuntimeError("Database not connected")
@@ -2663,6 +2782,7 @@ class PostgreSQLClient:
         if status == "failed":
             try:
                 from app.services.alert_service import (
+                    export_failure_signature,
                     notify_system_alert_email,
                     record_system_incident,
                 )
@@ -2676,6 +2796,12 @@ class PostgreSQLClient:
                     )[:2000],
                     category="export_failure",
                     entities=[export_id],
+                    # The cause, not the summary: the summary names this export
+                    # and so is unique per failure, which keyed every failed
+                    # export onto its own card. Grouping on the cause means the
+                    # fifth failure of the same MinIO outage is x5, not a fifth
+                    # identical card.
+                    signature=export_failure_signature(reason),
                 )
                 if alert:
                     await notify_system_alert_email(
@@ -3255,6 +3381,93 @@ class PostgreSQLClient:
                 "CREATE INDEX IF NOT EXISTS idx_alerts_signature ON alerts (signature) WHERE signature IS NOT NULL"
             )
 
+            # --- One system card per incident --------------------------------
+            # Export failures used to be keyed on their own summary, which names
+            # the export ("Export EXP1791745915333 failed …") and is therefore
+            # unique per failure. Every failed export opened a new card instead
+            # of counting on one, so the admin feed carried twelve identical
+            # "Export failed" rows for a single MinIO problem. Re-point those
+            # legacy rows at the cause-keyed signature, then fold together every
+            # system card that now shares a signature — sharing one is the
+            # definition of being the same incident.
+            #
+            # The digest has to be computed here rather than in SQL because
+            # ``crash_signature`` uses blake2s; both ends call the same helper,
+            # so a failure that happens after this migration lands on the card
+            # this creates rather than opening another one.
+            from app.services.alert_service import export_failure_signature
+
+            export_signature = export_failure_signature()
+            await conn.execute(
+                """UPDATE alerts SET signature = $1
+                    WHERE alert_type = 'system'
+                      AND signature LIKE 'export_failed:%'
+                      AND signature <> $1""",
+                export_signature,
+            )
+            # The earliest card survives; the group's occurrence counts are
+            # summed onto it and its newest sighting drives the ordering, and
+            # every read marker is carried across *before* the duplicates are
+            # deleted (their cascade would otherwise take that history with
+            # them). Idempotent: once collapsed, each group has one row and the
+            # statement rewrites it to the values it already holds.
+            await conn.execute(
+                """WITH ranked AS (
+                       SELECT alert_id,
+                              FIRST_VALUE(alert_id) OVER w AS keep_id,
+                              ROW_NUMBER() OVER w AS rn,
+                              SUM(occurrence_count) OVER w AS total_occurrences,
+                              MAX(COALESCE(last_occurrence_at, created_at)) OVER w AS last_seen,
+                              MAX(resolved_at) OVER w AS resolved_at
+                         FROM alerts
+                        WHERE alert_type = 'system' AND signature IS NOT NULL
+                     WINDOW w AS (PARTITION BY signature ORDER BY created_at, alert_id
+                                  ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+                   ), totals AS (
+                       SELECT keep_id, total_occurrences, last_seen, resolved_at
+                         FROM ranked WHERE rn = 1
+                   ), bumped AS (
+                       UPDATE alerts a
+                          SET occurrence_count = t.total_occurrences,
+                              last_occurrence_at = GREATEST(
+                                  COALESCE(a.last_occurrence_at, a.created_at), t.last_seen),
+                              resolved_at = COALESCE(a.resolved_at, t.resolved_at)
+                         FROM totals t
+                        WHERE a.alert_id = t.keep_id
+                      RETURNING a.alert_id
+                   ), moved_reads AS (
+                       INSERT INTO alert_reads (alert_id, user_id, read_at)
+                       SELECT r.keep_id, ar.user_id, ar.read_at
+                         FROM ranked r JOIN alert_reads ar ON ar.alert_id = r.alert_id
+                        WHERE r.rn > 1
+                       ON CONFLICT (alert_id, user_id) DO NOTHING
+                      RETURNING alert_id
+                   ), removed AS (
+                       DELETE FROM alerts a USING ranked r
+                        WHERE a.alert_id = r.alert_id AND r.rn > 1
+                      RETURNING a.alert_id
+                   )
+                   SELECT count(*) FROM removed"""
+            )
+
+            # Every job that has raised a threat card. A threat is keyed on the
+            # site, so one card is shared by every job that found it — and
+            # ``alerts.job_id`` only remembers the newest of them. Without this
+            # mapping a shared card would disappear from the feed of the job
+            # that raised it, which is a worse failure than the duplicate card
+            # it replaces.
+            await conn.execute(
+                """CREATE TABLE IF NOT EXISTS alert_jobs (
+    alert_id VARCHAR(24) NOT NULL REFERENCES alerts(alert_id) ON DELETE CASCADE,
+    job_id   VARCHAR(20) NOT NULL,
+    PRIMARY KEY (alert_id, job_id)
+)
+"""
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_alert_jobs_job ON alert_jobs (job_id)"
+            )
+
             await conn.execute(
                 """CREATE TABLE IF NOT EXISTS alert_reads (
     alert_id VARCHAR(24) NOT NULL REFERENCES alerts(alert_id) ON DELETE CASCADE,
@@ -3266,6 +3479,61 @@ class PostgreSQLClient:
             )
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_alert_reads_user ON alert_reads (user_id)"
+            )
+
+            # --- One threat card per site -------------------------------------
+            # ``alerts`` used to be UNIQUE(item_id), so the same page found by
+            # two jobs produced two cards that read identically — plus two
+            # emails for one finding. The card is now keyed on the site (url),
+            # which requires three things in this order:
+            #
+            #   1. remember every raising job, so sharing a card does not hide
+            #      it from any of them;
+            #   2. fold the rows that already exist per item onto one card per
+            #      url, carrying their jobs and read markers across before the
+            #      duplicates are dropped (the FK cascade would otherwise take
+            #      that history with them);
+            #   3. add the partial unique index the upsert now conflicts on.
+            #      This is also why it cannot be declared in the CREATE TABLE:
+            #      it would fail on a database that already holds duplicates.
+            await conn.execute(
+                """INSERT INTO alert_jobs (alert_id, job_id)
+                   SELECT alert_id, job_id FROM alerts
+                    WHERE alert_type = 'threat' AND job_id IS NOT NULL
+                   ON CONFLICT (alert_id, job_id) DO NOTHING"""
+            )
+            await conn.execute(
+                """WITH ranked AS (
+                       SELECT alert_id, url,
+                              FIRST_VALUE(alert_id) OVER w AS keep_id,
+                              ROW_NUMBER() OVER w AS rn
+                         FROM alerts
+                        WHERE alert_type = 'threat'
+                     WINDOW w AS (PARTITION BY url ORDER BY created_at, alert_id)
+                   ), moved_jobs AS (
+                       INSERT INTO alert_jobs (alert_id, job_id)
+                       SELECT r.keep_id, aj.job_id
+                         FROM ranked r JOIN alert_jobs aj ON aj.alert_id = r.alert_id
+                        WHERE r.rn > 1
+                       ON CONFLICT (alert_id, job_id) DO NOTHING
+                      RETURNING alert_id
+                   ), moved_reads AS (
+                       INSERT INTO alert_reads (alert_id, user_id, read_at)
+                       SELECT r.keep_id, ar.user_id, ar.read_at
+                         FROM ranked r JOIN alert_reads ar ON ar.alert_id = r.alert_id
+                        WHERE r.rn > 1
+                       ON CONFLICT (alert_id, user_id) DO NOTHING
+                      RETURNING alert_id
+                   ), removed AS (
+                       DELETE FROM alerts a USING ranked r
+                        WHERE a.alert_id = r.alert_id AND r.rn > 1
+                      RETURNING a.alert_id
+                   )
+                   SELECT count(*) FROM removed"""
+            )
+            await conn.execute(
+                """CREATE UNIQUE INDEX IF NOT EXISTS uq_alerts_threat_url
+                       ON alerts (url) WHERE alert_type = 'threat'"""
             )
 
             # CREATE TABLE IF NOT EXISTS skips tables that already exist, so a

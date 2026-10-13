@@ -1,0 +1,119 @@
+ok
+4:20 INFO Processing job JOB1791758059393 [en] depth=0/1 via browser for URL: https://www.scrapingcourse.com/?seedsrc=1
+22:34:21 INFO [JOB1791758059393] Navigating to: https://www.scrapingcourse.com/?seedsrc=1
+22:34:32 INFO [JOB1791758059393] . [after_dom_ready] url=https://www.scrapingcourse.com/?seedsrc=1 title='Learn Web Scraping with Challenges & Test Sites - ScrapingCourse.com' html=8810 chars rendered=1032 chars
+22:34:32 INFO [JOB1791758059393] Visible text appeared on page.
+22:34:34 INFO [JOB1791758059393] . [after_content_wait] url=https://www.scrapingcourse.com/?seedsrc=1 title='Learn Web Scraping with Challenges & Test Sites - ScrapingCourse.com' html=8810 chars rendered=1032 chars
+22:34:34 INFO [JOB1791758059393] Auto-discovered portal config for scrapingcourse.com
+22:34:34 INFO [JOB1791758059393] . Extraction results: html=8810 chars, rendered_text=1032 chars
+22:34:34 INFO [JOB1791758059393] . First 500 chars of rendered_text: Scraping | Course | Test sites and challenges to learn web scraping |  | Below is a list of demo Websites/Pages to scrape |  | Ecommerce |  | Eco
+22:34:35 INFO [JOB1791758059393] Interaction: settled=True expand=0 frames=0 tables=0 pages=0 search=False
+22:34:35 INFO [JOB1791758059393] . Browser returned: status=200, html=8810 chars, rendered=1032 chars
+22:34:35 INFO [JOB1791758059393] . HTML first 800 chars: <!DOCTYPE html><html lang="en"><head> |     <meta charset="UTF-8"> |     <meta name="viewport" content="width=device-width, initial-scale=1.0"> |     <meta h
+22:34:35 INFO [JOB1791758059393] . Rendered text first 500 chars: Scraping | Course | Test sites and challenges to learn web scraping |  | Below is a list of demo Websites/Pages to scrape |  | Ecommerce |  | Ecomme
+22:34:35 INFO [JOB1791758059393] JS-rendered text (1032 chars) is richer than HTML extraction (962 chars) . using rendered text.
+22:34:37 INFO Processing job JOB1791758059393 [en] depth=1/1 via browser for URL: https://www.scrapingcourse.com/login/cf-turnstile
+22:34:37 INFO Processing job JOB1791758059393 [en] depth=1/1 via browser for URL: https://www.scrapingcourse.com/login
+22:34:37 INFO Processing job JOB1791758059393 [en] depth=1/1 via browser for URL: https://www.scrapingcourse.com/login/cf-antibot
+22:34:37 INFO Processing job JOB1791758059393 [en] depth=1/1 via browser for URL: https://www.scrapingcourse.com/login/csrf
+22:34:38 INFO [JOB1791758059393] Navigating to: https://www.scrapingcourse.com/login/cf-turnstile
+22:34:38 INFO [JOB1791758059393] Recursive crawl queued 13 child pages (0 duplicates skipped)
+22:34:38 INFO [JOB1791758059393] Navigating to: https://www.scrapingcourse.com/login
+22:34:38 INFO [JOB1791758059393] Task settled in 0.00s
+22:34:38 INFO [JOB1791758059393] Navigating to: https://www.scrapingcourse.com/login/cf-antibot
+22:34:38 INFO [JOB1791758059393] Navigating to: https://www.scrapingcourse.com/login/csrf
+22:34:42 INFO Processing job JOB1791758059393 [en] depth=1/1 via browser for URL: https://www.scrapingcourse.com/antibot-challenge
+22:34:42 INFO [JOB1791758059393] Navigating to: https://www.scrapingcourse.com/antibot-challenge
+22:34:43 INFO [JOB1791758059393] . [after_dom_ready] url=https://www.scrapingcourse.com/login/cf-antibot title='Just a moment...' html=28767 chars rendered=270 chars
+22:34:43 INFO [JOB1791758059393] Cloudflare challenge detected . running solver .
+22:34:45 INFO [JOB1791758059393] . [after_dom_ready] url=https://www.scrapingcourse.com/login title='Login Challenge to Learn Web Scraping - ScrapingCourse.com' html=7397 chars rendered=173 chars
+22:34:45 INFO [JOB1791758059393] . [after_dom_ready] url=https://www.scrapingcourse.com/login/cf-turnstile title='Cloudflare Login Challenge to Learn Web Scraping - ScrapingCourse.com' html=8176 chars rendered=209 
+22:34:45 INFO [JOB1791758059393] . [after_dom_ready] url=https://www.scrapingcourse.com/login/csrf title='Login with CSRF Challenge to Learn Web Scraping-ScrapingCourse.com' html=7573 chars rendered=208 chars
+22:34:45 INFO [JOB1791758059393] Visible text appeared on page.
+22:34:45 INFO [JOB1791758059393] Visible text appeared on page.
+22:34:45 INFO [JOB1791758059393] Visible text appeared on page.
+22:34:47 INFO [JOB1791758059393] . [after_content_wait] url=https://www.scrapingcourse.com/login title='Login Challenge to Learn Web Scraping - ScrapingCourse.com' html=7397 chars rendered=173 chars
+22:34:47 INFO [JOB1791758059393] . [after_content_wait] url=https://www.scrapingcourse.com/login/cf-turnstile title='Cloudflare Login Challenge to Learn Web Scraping - ScrapingCourse.com' html=8176 chars rendered=2
+22:34:47 INFO [JOB1791758059393] Auto-discovered portal config for scrapingcourse.com
+22:34:47 INFO [JOB1791758059393] Turnstile widget present without a token . Chromium cannot solve this gate, handing the page to Camoufox
+22:34:47 INFO [JOB1791758059393] Patchright unable to clear Cloudflare . trying Camoufox fallback
+22:34:47 INFO [JOB1791758059393] . Camoufox fallback attempt 1/3 . os=windows screen=(1920, 1080) locale=en-US timezone=geoip
+22:34:47 INFO [JOB1791758059393] Camoufox slot acquired with 3258 MiB available
+22:34:47 INFO [JOB1791758059393] . [after_content_wait] url=https://www.scrapingcourse.com/login/csrf title='Login with CSRF Challenge to Learn Web Scraping-ScrapingCourse.com' html=7573 chars rendered=208 chars
+22:34:47 INFO [JOB1791758059393] . [pre_login] url=https://www.scrapingcourse.com/login title='Login Challenge to Learn Web Scraping - ScrapingCourse.com' html=7397 chars rendered=173 chars
+22:34:47 INFO [JOB1791758059393] Using portal handler for 'ScrapingCourse Login Challenge' .
+22:34:47 INFO [JOB1791758059393] Auto-discovered portal config for scrapingcourse.com
+22:34:47 INFO [JOB1791758059393] . [pre_login] url=https://www.scrapingcourse.com/login/csrf title='Login with CSRF Challenge to Learn Web Scraping-ScrapingCourse.com' html=7573 chars rendered=208 chars
+22:34:47 INFO [JOB1791758059393] Using portal handler for 'ScrapingCourse Login Challenge' .
+22:34:48 INFO [JOB1791758059393] . [after_dom_ready] url=https://www.scrapingcourse.com/antibot-challenge title='Just a moment...' html=28983 chars rendered=270 chars
+22:34:48 INFO [JOB1791758059393] Cloudflare challenge detected . running solver .
+22:34:54 INFO [JOB1791758059393] Portal handler completed: login=False, extracted=1 targets, pages_visited=[]
+22:34:54 INFO [JOB1791758059393] Login answered with an auth error page . reloading the form and retrying the login once with a fresh token
+22:34:56 INFO [JOB1791758059393] Portal handler completed: login=False, extracted=1 targets, pages_visited=[]
+22:34:56 INFO [JOB1791758059393] Login answered with an auth error page . reloading the form and retrying the login once with a fresh token
+22:35:14 INFO [JOB1791758059393] Login retry finished: login_successful=True
+22:35:14 INFO [JOB1791758059393] . [post_login] url=https://www.scrapingcourse.com/dashboard title='Success Page - ScrapingCourse.com' html=13198 chars rendered=407 chars
+22:35:14 INFO [JOB1791758059393] . Extraction results: html=13198 chars, rendered_text=407 chars
+22:35:14 INFO [JOB1791758059393] . First 500 chars of rendered_text: Scraping | Course | Welcome, Scraper! Logout | Login Challenge | Challenge |  | Authentication Protected Data |  | Chaz Kangeroo Hoodie | $52 | T
+22:35:21 INFO [JOB1791758059393] Login retry finished: login_successful=True
+22:35:21 INFO [JOB1791758059393] . [post_login] url=https://www.scrapingcourse.com/dashboard title='Success Page - ScrapingCourse.com' html=13198 chars rendered=407 chars
+22:35:21 INFO [JOB1791758059393] . Extraction results: html=13198 chars, rendered_text=407 chars
+22:35:21 INFO [JOB1791758059393] . First 500 chars of rendered_text: Scraping | Course | Welcome, Scraper! Logout | Login Challenge | Challenge |  | Authentication Protected Data |  | Chaz Kangeroo Hoodie | $52 | T
+22:35:21 INFO [JOB1791758059393] Interaction: settled=False expand=0 frames=0 tables=0 pages=0 search=False
+22:35:21 INFO [JOB1791758059393] . Portal structured data keys: ['products']
+22:35:21 INFO [JOB1791758059393] . Browser returned: status=200, html=13198 chars, rendered=407 chars
+22:35:21 INFO [JOB1791758059393] . HTML first 800 chars: <!DOCTYPE html><html lang="en"><head> |     <meta charset="UTF-8"> |     <meta name="viewport" content="width=device-width, initial-scale=1.0"> |     <meta h
+22:35:21 INFO [JOB1791758059393] . Rendered text first 500 chars: Scraping | Course | Welcome, Scraper! Logout | Login Challenge | Challenge |  | Authentication Protected Data |  | Chaz Kangeroo Hoodie | $52 | Teto
+22:35:21 INFO [JOB1791758059393] JS-rendered text (407 chars) is richer than HTML extraction (360 chars) . using rendered text.
+22:35:22 INFO [JOB1791758059393] Task settled in 0.01s
+22:35:22 INFO Processing job JOB1791758059393 [en] depth=1/1 via browser for URL: https://www.scrapingcourse.com/cloudflare-challenge
+22:35:22 INFO [JOB1791758059393] Navigating to: https://www.scrapingcourse.com/cloudflare-challenge
+22:35:24 INFO [JOB1791758059393] Camoufox cleared Cloudflare on attempt 1
+22:35:24 INFO [JOB1791758059393] Running configured portal login inside Camoufox
+22:35:27 INFO [JOB1791758059393] Challenge still present after solver . waiting for auto-resolve
+22:35:27 INFO [JOB1791758059393] Interaction: settled=False expand=0 frames=0 tables=0 pages=0 search=False
+22:35:27 INFO [JOB1791758059393] . Portal structured data keys: ['products']
+22:35:27 INFO [JOB1791758059393] . Browser returned: status=200, html=13198 chars, rendered=407 chars
+22:35:27 INFO [JOB1791758059393] . HTML first 800 chars: <!DOCTYPE html><html lang="en"><head> |     <meta charset="UTF-8"> |     <meta name="viewport" content="width=device-width, initial-scale=1.0"> |     <meta h
+22:35:27 INFO [JOB1791758059393] . Rendered text first 500 chars: Scraping | Course | Welcome, Scraper! Logout | Login Challenge | Challenge |  | Authentication Protected Data |  | Chaz Kangeroo Hoodie | $52 | Teto
+22:35:27 INFO [JOB1791758059393] JS-rendered text (407 chars) is richer than HTML extraction (360 chars) . using rendered text.
+22:35:28 INFO [JOB1791758059393] Task settled in 0.00s
+22:35:30 INFO [JOB1791758059393] . [after_dom_ready] url=https://www.scrapingcourse.com/cloudflare-challenge title='Just a moment...' html=28971 chars rendered=270 chars
+22:35:30 INFO [JOB1791758059393] Cloudflare challenge detected . running solver .
+22:35:30 INFO [JOB1791758059393] Verification passed but redirect never fired . forcing reload
+22:35:31 INFO [JOB1791758059393] Challenge still present after solver . waiting for auto-resolve
+22:35:34 INFO [JOB1791758059393] Verification passed but redirect never fired . forcing reload
+22:35:44 INFO [JOB1791758059393] Challenge did not auto-resolve within patience budget
+22:35:45 INFO [JOB1791758059393] Visible text appeared on page.
+22:35:47 INFO [JOB1791758059393] . [after_content_wait] url=https://www.scrapingcourse.com/login/cf-antibot title='Just a moment...' html=29023 chars rendered=270 chars
+22:35:47 INFO [JOB1791758059393] cf_clearance present in Patchright cookie jar . re-navigating once before Camoufox fallback
+22:35:48 INFO [JOB1791758059393] Challenge did not auto-resolve within patience budget
+22:35:48 INFO [JOB1791758059393] Visible text appeared on page.
+22:35:49 INFO [JOB1791758059393] Camoufox portal login succeeded
+22:35:50 INFO [JOB1791758059393] Patchright unable to clear Cloudflare . trying Camoufox fallback
+22:35:50 INFO [JOB1791758059393] . Camoufox fallback attempt 1/3 . os=windows screen=(1920, 1080) locale=en-US timezone=geoip
+22:35:50 INFO [JOB1791758059393] Camoufox slot acquired with 1795 MiB available
+22:35:50 INFO [JOB1791758059393] . [after_content_wait] url=https://www.scrapingcourse.com/antibot-challenge title='Just a moment...' html=29026 chars rendered=270 chars
+22:35:50 INFO [JOB1791758059393] cf_clearance present in Patchright cookie jar . re-navigating once before Camoufox fallback
+22:35:53 INFO [JOB1791758059393] Auto-discovered portal config for scrapingcourse.com
+22:35:53 INFO [JOB1791758059393] Login already completed inside Camoufox; using captured authenticated content
+22:35:53 INFO [JOB1791758059393] . Extraction results: html=13198 chars, rendered_text=440 chars
+22:35:53 INFO [JOB1791758059393] . First 500 chars of rendered_text: Success Page - ScrapingCourse.com | Scraping | Course | Welcome, Scraper! | Logout | Login Challenge | Challenge | Authentication Protected Data 
+22:35:53 INFO [JOB1791758059393] . Portal structured data keys: ['products']
+22:35:53 INFO [JOB1791758059393] . Browser returned: status=200, html=13198 chars, rendered=440 chars
+22:35:53 INFO [JOB1791758059393] . HTML first 800 chars: <!DOCTYPE html><html lang="en"><head> |     <meta charset="UTF-8"> |     <meta name="viewport" content="width=device-width, initial-scale=1.0"> |     <meta h
+22:35:53 INFO [JOB1791758059393] . Rendered text first 500 chars: Success Page - ScrapingCourse.com | Scraping | Course | Welcome, Scraper! | Logout | Login Challenge | Challenge | Authentication Protected Data | C
+22:35:53 INFO [JOB1791758059393] JS-rendered text (440 chars) is richer than HTML extraction (360 chars) . using rendered text.
+22:35:54 INFO [JOB1791758059393] Patchright unable to clear Cloudflare . trying Camoufox fallback
+22:35:54 INFO [JOB1791758059393] . Camoufox fallback attempt 1/3 . os=windows screen=(1920, 1080) locale=en-US timezone=geoip
+22:35:54 INFO [JOB1791758059393] Camoufox slot acquired with 2496 MiB available
+22:35:54 INFO [JOB1791758059393] Task settled in 0.00s
+22:36:05 INFO [JOB1791758059393] Challenge still present after solver . waiting for auto-resolve
+22:36:10 INFO [JOB1791758059393] Verification passed but redirect never fired . forcing reload
+22:36:29 INFO [JOB1791758059393] Challenge did not auto-resolve within patience budget
+22:41:20 ERRO [JOB1791758059393] Deep worker page budget exceeded (240s) . site abandoned (url=https://www.scrapingcourse.com/cloudflare-challenge)
+22:41:21 INFO [JOB1791758059393] Task settled in 0.84s
+22:41:23 ERRO [JOB1791758059393] Deep worker page budget exceeded (240s) . site abandoned (url=https://www.scrapingcourse.com/login/cf-antibot)
+22:41:23 ERRO [JOB1791758059393] Deep worker page budget exceeded (240s) . site abandoned (url=https://www.scrapingcourse.com/antibot-challenge)
+22:41:23 INFO [JOB1791758059393] Task settled in 0.02s
+22:41:23 INFO [JOB1791758059393] Task settled in 0.09s

@@ -134,6 +134,27 @@ class TestTopicDiscovery:
 class TestMultiFormatContent:
     """Validate multi-format ingestion without disturbing the HTML contract."""
 
+    def test_durable_task_id_roundtrip_across_content_and_languages(self):
+        for content_kind in ("html", "pdf", "docx", "audio"):
+            for language in ("en", "am", "all"):
+                original = CrawlResult(
+                    job_id="JOB00000001",
+                    item_id="ITEM00000001",
+                    url="https://example.com/content",
+                    html="content",
+                    status_code=200,
+                    worker="surface",
+                    language=language,
+                    content_kind=content_kind,
+                )
+                original.task_id = "d8c33c52-9ff1-4c81-8c34-38e1a65e16c0"
+
+                restored = CrawlResult(**json.loads(original.model_dump_json()))
+
+                assert restored.task_id == original.task_id
+                assert restored.content_kind == content_kind
+                assert restored.language == language
+
     def test_crawl_result_defaults_to_html(self):
         """Plain HTML crawling must be unchanged: content_kind defaults to 'html'."""
         result = CrawlResult(
@@ -182,6 +203,7 @@ class TestStage2_WorkerToParser:
         """CrawlResult survives JSON serialization for Kafka."""
         original = CrawlResult(
             job_id="JOB00000001",
+            task_id="d8c33c52-9ff1-4c81-8c34-38e1a65e16c0",
             item_id="ITEM00000001",
             url="https://example.com",
             html="<html><body>Hello</body></html>",
@@ -194,6 +216,7 @@ class TestStage2_WorkerToParser:
         )
         json_bytes = original.model_dump_json().encode("utf-8")
         restored = CrawlResult(**json.loads(json_bytes))
+        assert restored.task_id == original.task_id
         assert restored.item_id == original.item_id
         assert restored.html == original.html
         assert restored.extracted_links == ["https://a.com"]

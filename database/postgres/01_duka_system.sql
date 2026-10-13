@@ -560,6 +560,29 @@ CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts (severity DESC, created
 CREATE INDEX IF NOT EXISTS idx_alerts_job      ON alerts (job_id);
 CREATE INDEX IF NOT EXISTS idx_alerts_type     ON alerts (alert_type, created_at DESC);
 
+-- One threat card per site. The card is shared by every job that found it, so
+-- the upsert conflicts on (url) for threat rows instead of on (item_id): the
+-- same page crawled by an operator's job and a user's job is a single finding,
+-- not two cards and two emails. System incidents keep their own arbiter --
+-- ``item_id`` carries their crash signature and is NOT NULL, so they are
+-- excluded from this partial index by the predicate.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_alerts_threat_url
+    ON alerts (url) WHERE alert_type = 'threat';
+
+-- Every job that has raised a threat card. ``alerts.job_id`` only tracks the
+-- newest sighting (so the card links to the most recent job affected), which
+-- would otherwise hide a shared card from the job that first raised it.
+CREATE TABLE IF NOT EXISTS alert_jobs (
+
+    alert_id        VARCHAR(24) NOT NULL REFERENCES alerts(alert_id) ON DELETE CASCADE,
+
+    job_id          VARCHAR(20) NOT NULL,
+
+    PRIMARY KEY (alert_id, job_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_alert_jobs_job ON alert_jobs (job_id);
+
 -- Per-user read markers. Keyed on (alert_id, user_id) so two operators of the
 -- same job each clear their own badge; CASCADE keeps rows from outliving their
 -- alert.

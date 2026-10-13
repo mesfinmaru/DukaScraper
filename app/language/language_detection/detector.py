@@ -32,13 +32,6 @@ ETHIOPIC_PUNCTUATION = {"\u12e2", "\u12ac", "\u12ec", "\u12e5", "\u12e6"}
 # ---------------------------------------------------------------------------
 ETHIOPIC_LANGUAGES = {"am", "om", "ti", "so", "sg", "sid"}
 
-# Tigrinya-specific characters — characters that appear in Tigrinya
-# but NOT (or extremely rarely) in standard Amharic.
-# Only truly exclusive Ge'ez characters; shared chars like ጠ are excluded.
-TIGRINYA_CHARS = set("\u1380\u12d0\u1338")
-# Require a strong signal — Amharic is ~10x more common than Tigrinya.
-TIGRINYA_MIN_COUNT = 4
-
 # Oromo uses Latin script — word signatures
 OROMO_SIGNATURES = {
     " kan ", " fi ", " iyaa ", " kee ", " isaa ", " ta'a ", " wara ",
@@ -72,21 +65,6 @@ def _latin_chars(text: str) -> int:
     return sum(1 for ch in text if ch.isascii() and ch.isalpha())
 
 
-def _detect_ethiopic_language(text: str) -> str:
-    """Distinguish between Ethiopic-script languages.
-
-    All use the same Unicode block, so we differentiate by:
-    1. Tigrinya-specific characters (higher threshold to avoid false positives)
-    2. Common word patterns
-    3. Default to Amharic (most common)
-    """
-    tigrinya_count = sum(1 for ch in text if ch in TIGRINYA_CHARS)
-    if tigrinya_count >= TIGRINYA_MIN_COUNT:
-        return "ti"
-
-    return "am"
-
-
 def _detect_language_raw(text: str, fallback: str = "unknown") -> str:
     """Detect the language of a text snippet.
 
@@ -113,7 +91,7 @@ def _detect_language_raw(text: str, fallback: str = "unknown") -> str:
         ethiopic >= max(3, latin)
         or ethiopic / max(1, latin + ethiopic) >= 0.20
     ):
-        return _detect_ethiopic_language(normalized)
+        return "am"
 
     # --- Stage 2: Latin script → Ethiopian Latin-script languages, else English ---
     if latin > 0:

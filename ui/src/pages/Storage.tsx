@@ -641,7 +641,12 @@ export default function Storage() {
   const [data, setData] = useState<BucketItemsResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [viewer, setViewer] = useState<{ name: string; content: string } | null>(null)
+  const [viewer, setViewer] = useState<{
+    name: string
+    content: string
+    pdfUrl?: string
+    docxBlob?: Blob
+  } | null>(null)
   const [viewLoading, setViewLoading] = useState(false)
   const [viewError, setViewError] = useState<string | null>(null)
   const [batchFormat, setBatchFormat] = useState<DownloadFormat>(DEFAULT_FORMAT.raw)
@@ -658,9 +663,46 @@ export default function Storage() {
   const [showContext, setShowContext] = useState(false)
   const [expandedContext, setExpandedContext] = useState<Set<string>>(new Set())
   const selectAllRef = useRef<HTMLInputElement>(null)
+  const docxContainerRef = useRef<HTMLDivElement>(null)
 
   const canConvert = FORMATS_BY_TAB[tab].length > 0
   const canPreview = tab === "raw" || tab === "parsed"
+
+  useEffect(() => {
+    const pdfUrl = viewer?.pdfUrl
+    return () => {
+      if (pdfUrl) URL.revokeObjectURL(pdfUrl)
+    }
+  }, [viewer?.pdfUrl])
+
+  useEffect(() => {
+    const docxBlob = viewer?.docxBlob
+    const container = docxContainerRef.current
+    if (!docxBlob || !container || viewLoading) return
+
+    let cancelled = false
+    container.replaceChildren()
+    void (async () => {
+      try {
+        const { renderAsync } = await import("docx-preview")
+        const rendered = document.createElement("div")
+        await renderAsync(docxBlob, rendered, rendered, { ignoreWidth: true })
+        if (!cancelled) container.replaceChildren(...Array.from(rendered.childNodes))
+      } catch (e) {
+        if (!cancelled) {
+          container.textContent = e instanceof Error
+            ? `Could not render this DOCX: ${e.message}`
+            : "Could not render this DOCX."
+          container.className = "p-4 text-sm text-red-700"
+        }
+      }
+    })()
+
+    return () => {
+      cancelled = true
+      container.replaceChildren()
+    }
+  }, [viewer?.docxBlob, viewLoading])
 
   // Keep the batch format in sync when switching tabs.
   useEffect(() => {
@@ -839,6 +881,17 @@ export default function Storage() {
       }
       setViewLoading(true)
       try {
+        if (name.toLowerCase().endsWith(".pdf")) {
+          const { blob } = await api.downloadStorageObject(tab, name)
+          const pdf = new Blob([blob], { type: "application/pdf" })
+          setViewer({ name, content: "", pdfUrl: URL.createObjectURL(pdf) })
+          return
+        }
+        if (name.toLowerCase().endsWith(".docx")) {
+          const { blob } = await api.downloadStorageObject(tab, name)
+          setViewer({ name, content: "", docxBlob: blob })
+          return
+        }
         const text = await api.getStorageObjectText(tab, name)
         let pretty = text
         try {
@@ -1343,7 +1396,11 @@ export default function Storage() {
               <span className="text-xs text-slate-500">
                 {audioMimeType(viewer.name)
                   ? "Audio preview"
-                  : `${formatBytes(new Blob([viewer.content]).size)} · JSON/text preview`}
+                  : viewer.pdfUrl
+                    ? "PDF preview"
+                    : viewer.docxBlob
+                      ? `${formatBytes(viewer.docxBlob.size)} · DOCX preview`
+                      : `${formatBytes(new Blob([viewer.content]).size)} · JSON/text preview`}
               </span>
               <a
                 href={api.getStorageObjectUrl(tab, viewer.name)}
@@ -1366,6 +1423,17 @@ export default function Storage() {
                 />
                 Your browser does not support audio playback.
               </audio>
+            ) : viewer.pdfUrl ? (
+              <iframe
+                key={viewer.pdfUrl}
+                src={viewer.pdfUrl}
+                title={`PDF preview: ${viewer.name}`}
+                className="h-[70vh] min-h-[420px] w-full rounded-lg border border-slate-800 bg-slate-950"
+              />
+            ) : viewer.docxBlob ? (
+              <div className="storage-docx-preview h-[70vh] min-h-[420px] overflow-y-auto overflow-x-hidden rounded-lg border border-slate-800 bg-slate-200 p-2">
+                <div ref={docxContainerRef} />
+              </div>
             ) : (
               <pre className="max-h-[60vh] overflow-auto rounded-lg border border-slate-800 bg-slate-950/80 p-4 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap text-slate-300">
                 {viewer.content}

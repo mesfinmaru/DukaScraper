@@ -137,7 +137,7 @@ from app.common.constants.intelligence_categories import (
 from app.common.constants.source_types import ALL_SOURCE_TYPES, DEFAULT_SOURCE_TYPE
 from app.common.utils.minio_naming import site_from_url
 from app.pipeline.schemas import IntelligenceAnalytics, ParsedItem
-from app.services.alert_service import record_alert
+from app.services.alert_service import notify_alert_email, record_alert
 from app.services.groq_batch import GroqBatchClient, GroqBatchError
 from app.services.llm_analysis_queue import LLMAnalysisQueue
 from app.storage.postgres.client import pg_client
@@ -1516,13 +1516,21 @@ async def analyze_parsed_item(parsed_item) -> str:
 async def _maybe_raise_alert(parsed_item, intelligence) -> None:
     """Mirror a high-severity finding into the alert feed and email on new.
 
-    Emails only when the finding is genuinely new — a first sighting, or an
-    existing alert whose severity has gone *up*. Kafka is at-least-once and the
-    analysis runs more than once per item in several paths (retry, queue
-    redelivery, a second pass after a fallback label), so keying the email off
-    "an alert row exists" sends the owner the same threat repeatedly. An inbox
-    that repeats itself gets filtered, and a filtered inbox is the same as no
-    alerting at all.
+    Emails only when the finding is genuinely new to somebody — a first
+    sighting, an existing alert whose severity has gone *up*, or the first time
+    *this job* produced it. Kafka is at-least-once and the analysis runs more
+    than once per item in several paths (retry, queue redelivery, a second pass
+    after a fallback label), so keying the email off "an alert row exists"
+    sends the owner the same threat repeatedly. An inbox that repeats itself
+    gets filtered, and a filtered inbox is the same as no alerting at all.
+
+    The per-job case is why this uses ``should_notify`` rather than
+    ``escalated``: a threat card is shared per site, so when another job has
+    already collected the site, the user whose crawl found it must still be
+    told — without a second card being created in the administrator's feed.
+
+    ``notify_alert_email`` sends to that job's owner and to every active
+    administrator; system incidents stay administrator-only.
 
     Never raises: alerting is downstream of the analysis, and a mail server
     outage must not turn a successfully-analysed item into a retried one. The
@@ -1546,9 +1554,14 @@ async def _maybe_raise_alert(parsed_item, intelligence) -> None:
     except Exception:
         logger.exception("Could not raise alert for item %s", parsed_item.item_id)
         return
-    if alert is None or not alert.escalated:
+    if alert is None or not alert.should_notify:
         return
     try:
+        # `notify_alert_email` must stay imported at module level. It was once
+        # missing from this module's imports, so every delivery here raised
+        # NameError — which the handler below swallowed and logged as a mail
+        # failure, leaving the gap invisible because the alert itself still
+        # appeared in the feed.
         await notify_alert_email(parsed_item.job_id, alert.alert_id)
     except Exception:
         logger.exception("Alert email delivery failed for %s", alert.alert_id)

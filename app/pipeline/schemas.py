@@ -189,6 +189,7 @@ class CrawlResult(BaseModel):
     """
 
     job_id: str = Field(..., description="job_id of the originating CrawlRequest")
+    task_id: str | None = Field(default=None, description="Durable PostgreSQL task identifier")
     item_id: str = Field(..., description="Per-page item identifier, e.g. 'ITEM00000001'")
     url: str
     html: str  # Raw HTML content, or extracted text for non-HTML (content_kind != 'html')

@@ -237,6 +237,22 @@ EMPTY_HTML_PATTERNS = [
     r'^<html>(\s*<head>\s*</head>)?\s*<body>\s*</body>\s*</html>$',  # Completely empty HTML document (with or without <head>)
     r'<div\s+id=["\']?(root|app|__next)["\']?\s*>\s*</div>',  # React/Vue/Next.js empty root shells
 ]
+# HTML text that only appears on a page whose real content is rendered by
+# JavaScript. Measured on scrapingcourse.com/javascript-rendering: the HTTP
+# response is 29 KB of markup whose entire visible text is "Enable JavaScript to
+# see products" — no challenge, no empty-root shell, so nothing in the
+# escalation rules matched, and the 88-character placeholder was stored as the
+# page. The products only exist after a browser runs the site's script, which is
+# exactly what the deep worker is for.
+JS_REQUIRED_PATTERNS = [
+    r'enable\s+javascript',
+    r'javascript\s+(?:is\s+)?required',
+    r'requires?\s+javascript',
+    r'turn\s+on\s+javascript',
+    r'you\s+need\s+to\s+enable\s+javascript',
+]
+JS_REQUIRED_REGEX = [re.compile(pat, re.IGNORECASE) for pat in JS_REQUIRED_PATTERNS]
+
 EMPTY_HTML_REGEX = [re.compile(pat, re.IGNORECASE) for pat in EMPTY_HTML_PATTERNS]
 
 
@@ -450,6 +466,10 @@ class WorkerAssignmentEngine:
             for pattern in EMPTY_HTML_REGEX:
                 if pattern.search(html_content):
                     return True, "js_rendered_spa_shell"
+
+            for pattern in JS_REQUIRED_REGEX:
+                if pattern.search(html_content):
+                    return True, "js_required_content"
 
         return False, None
 

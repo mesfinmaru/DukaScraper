@@ -82,6 +82,36 @@ class AsyncRecorder:
         return None
 
 
+def _allocate(item_id: str = "ITEM-DURABLE-TEST"):
+    async def _inner():
+        return item_id
+
+    return _inner
+
+
+def _mock_durable_queue(monkeypatch):
+    from app.services import job_task_queue
+    from app.storage.postgres.client import pg_client
+
+    tasks: list[dict] = []
+
+    async def _allocate_item_id():
+        return "ITEM-DURABLE-TEST"
+
+    async def _create_task(**kwargs):
+        tasks.append(kwargs)
+        return kwargs["task_id"], True
+
+    async def _mark_dispatched(_task_id):
+        return None
+
+    monkeypatch.setattr(pg_client, "allocate_item_id", _allocate_item_id)
+    monkeypatch.setattr(pg_client, "create_durable_job_task", _create_task)
+    monkeypatch.setattr(pg_client, "mark_durable_job_task_dispatched", _mark_dispatched)
+    monkeypatch.setattr(job_task_queue, "publish_job_stage", AsyncRecorder())
+    return tasks
+
+
 # ===========================================================================
 # 1. DATA TYPES
 # ===========================================================================
@@ -240,11 +270,24 @@ class TestDeepBinaryFlow:
         producer = FakeProducer()
         request = CrawlRequest(
             job_id="JOB-DEEP-BINARY",
+            task_id="d8c33c52-9ff1-4c81-8c34-38e1a65e16c0",
             url=f"https://x.test/file.{kind.value}",
             worker_type="deep",
             language="en",
         )
-        await DEEP.process_non_html_content(producer, request, "ITEM-DEEP-BINARY", kind)
+        async def _advance(**_kwargs):
+            return True
+
+        async def _dispatched(_task_id):
+            return None
+
+        monkeypatch.setattr(DEEP.pg_client, "advance_durable_job_task", _advance)
+        monkeypatch.setattr(DEEP.pg_client, "mark_durable_job_task_dispatched", _dispatched)
+        lease_context = DEEP.bind_durable_task_lease("lease-token")
+        try:
+            await DEEP.process_non_html_content(producer, request, "ITEM-DEEP-BINARY", kind)
+        finally:
+            DEEP.unbind_durable_task_lease(lease_context)
 
         assert len(archived) == 1
         assert archived[0]["payload"] == payload
@@ -253,6 +296,7 @@ class TestDeepBinaryFlow:
         assert topic == DEEP.CRAWL_RAW_TOPIC
         assert key == b"JOB-DEEP-BINARY"
         result = CrawlResult(**json.loads(value))
+        assert result.task_id == request.task_id
         assert result.content_kind == kind.value
         assert text in result.html
         assert result.raw_object_path and result.raw_object_path.endswith(
@@ -265,10 +309,9 @@ class TestDataTypeAudio:
     """Audio: crawl worker hand-off -> transcribe worker -> CrawlResult."""
 
     async def test_deep_hands_off_audio_to_transcriber(self, monkeypatch):
-        register = AsyncRecorder()
+        durable_tasks = _mock_durable_queue(monkeypatch)
         logs = AsyncRecorder()
         stages = AsyncRecorder()
-        monkeypatch.setattr(DEEP.pg_client, "register_job_tasks", register)
         monkeypatch.setattr(DEEP.pg_client, "record_crawl_log", logs)
         monkeypatch.setattr(DEEP, "publish_job_stage", stages)
 
@@ -283,24 +326,38 @@ class TestDataTypeAudio:
             producer, request, "ITEM-DEEP-AUDIO", ContentKind.AUDIO
         )
 
-        assert register.calls == [("JOB-DEEP-AUDIO", 1)]
+        assert len(durable_tasks) == 1
+        assert durable_tasks[0]["worker_type"] == "transcribe"
         assert len(producer.sent) == 1
         topic, value, key = producer.sent[0]
         assert topic == "audio.requests"
         assert key == b"JOB-DEEP-AUDIO"
         handed = AudioTranscriptionRequest(**json.loads(value))
         assert handed.item_id == "ITEM-DEEP-AUDIO"
+        assert handed.task_id == durable_tasks[0]["task_id"]
         assert handed.worker_type == "deep"
         assert handed.network == "surface"
 
     async def test_surface_hands_off_audio_and_transcribe_emits_result(self, monkeypatch):
         from app.storage.postgres.client import pg_client
+        from app.services import job_task_queue
 
-        register = AsyncRecorder()
         complete = AsyncRecorder()
-        monkeypatch.setattr(pg_client, "register_job_tasks", register)
         monkeypatch.setattr(pg_client, "complete_job_task", complete)
         monkeypatch.setattr(SURFACE.pg_client, "record_crawl_log", AsyncRecorder())
+
+        durable_tasks: list[dict] = []
+
+        async def _create_durable_task(**kwargs):
+            durable_tasks.append(kwargs)
+            return kwargs["task_id"], True
+
+        async def _mark_dispatched(_task_id):
+            return None
+
+        monkeypatch.setattr(pg_client, "create_durable_job_task", _create_durable_task)
+        monkeypatch.setattr(pg_client, "mark_durable_job_task_dispatched", _mark_dispatched)
+        monkeypatch.setattr(job_task_queue, "publish_job_stage", AsyncRecorder())
 
         stages: list[dict] = []
 
@@ -312,19 +369,26 @@ class TestDataTypeAudio:
         # --- Step 1: the surface worker classifies a .mp3 and hands it off ---
         producer = FakeProducer()
         request = CrawlRequest(
-            job_id="JOB-CAP", url="https://x.test/podcast.mp3", worker_type="surface", language="en"
+            job_id="JOB-CAP",
+            task_id="d8c33c52-9ff1-4c81-8c34-38e1a65e16c0",
+            url="https://x.test/podcast.mp3",
+            worker_type="surface",
+            language="en",
         )
         assert ContentIngestionService.classify_url(request.url) is ContentKind.AUDIO
         await SURFACE.process_non_html_content(
             producer, request, "ITEM-CAP", ContentKind.AUDIO
         )
 
-        assert register.calls == [("JOB-CAP", 1)], "hand-off must register an outstanding task"
+        assert len(durable_tasks) == 1
+        assert durable_tasks[0]["worker_type"] == "transcribe"
         assert len(producer.sent) == 1
         topic, value, key = producer.sent[0]
         assert topic == "audio.requests"
         assert key == b"JOB-CAP"
         handed = AudioTranscriptionRequest(**json.loads(value))
+        assert handed.task_id == durable_tasks[0]["task_id"]
+        assert handed.task_id != request.task_id
         assert handed.item_id == "ITEM-CAP"
         assert handed.worker_type == "surface"
 
@@ -340,6 +404,24 @@ class TestDataTypeAudio:
             TRANSCRIBE,
             "transcribe_bytes",
             lambda payload, *, model, content_type=None: "spoken words",
+        )
+        async def _claim(_task_id, _worker_type, _lease_seconds):
+            return "transcribe-lease"
+
+        async def _advance_transcribe(**_kwargs):
+            return True
+
+        async def _mark_transcribe_dispatched(_task_id):
+            return None
+
+        monkeypatch.setattr(TRANSCRIBE.pg_client, "claim_durable_job_task", _claim)
+        monkeypatch.setattr(
+            TRANSCRIBE.pg_client, "advance_durable_job_task", _advance_transcribe
+        )
+        monkeypatch.setattr(
+            TRANSCRIBE.pg_client,
+            "mark_durable_job_task_dispatched",
+            _mark_transcribe_dispatched,
         )
         settled = AsyncRecorder()
         monkeypatch.setattr(TRANSCRIBE.pg_client, "complete_job_task", settled)
@@ -359,7 +441,7 @@ class TestDataTypeAudio:
 
         monkeypatch.setattr(TRANSCRIBE, "_fetch_audio", _fetch)
 
-        await TRANSCRIBE.process_request(tproducer, handed)
+        await TRANSCRIBE.process_message_safely(tproducer, value)
 
         assert settled.calls == [("JOB-CAP",)], "transcribe must settle the hand-off slot"
         assert len(tproducer.sent) == 1
@@ -367,6 +449,7 @@ class TestDataTypeAudio:
         assert out_topic == "crawl.raw"
         assert out_key == b"JOB-CAP"
         result = CrawlResult(**json.loads(out_value))
+        assert result.task_id == handed.task_id
         assert archived[0]["payload"] == audio_payload
         assert result.content_kind == "audio"
         assert result.html == "spoken words"
@@ -440,8 +523,7 @@ class TestWorkerRouting:
 
 class TestSurfaceEscalation:
     async def test_surface_republishes_as_deep_and_transfers_task(self, monkeypatch):
-        register = AsyncRecorder()
-        monkeypatch.setattr(SURFACE.pg_client, "register_job_tasks", register)
+        durable_tasks = _mock_durable_queue(monkeypatch)
 
         producer = FakeProducer()
         request = CrawlRequest(
@@ -450,13 +532,41 @@ class TestSurfaceEscalation:
         ok = await SURFACE.escalate_to_deep(producer, request, "http_403_forbidden_or_waf")
 
         assert ok is True
-        assert register.calls == [("JOB-ESC", 1)]
+        assert len(durable_tasks) == 1
         topic, value, key = producer.sent[0]
         assert topic == SURFACE.CONSUME_TOPIC
         escalated = CrawlRequest(**json.loads(value))
+        assert escalated.task_id == durable_tasks[0]["task_id"]
         assert escalated.worker_type == "deep"
         assert escalated.retry_count == 1
         assert escalated.escalation_reason == "http_403_forbidden_or_waf"
+
+    async def test_durable_queue_failure_closes_the_site_instead_of_raising(
+        self, monkeypatch
+    ):
+        """A database failure while persisting the DEEP task must not lose the page.
+
+        Measured on a depth-1 crawl of scrapingcourse.com: the durable insert
+        raised `AmbiguousParameterError`, the exception escaped `escalate_to_deep`
+        and aborted the request AFTER the fetch, so the two Cloudflare challenge
+        pages ended with no crawl_log row and no content at all. Returning False
+        lets the caller record the site as an escalation failure.
+        """
+        from app.services import job_task_queue
+
+        async def _boom(**kwargs):
+            raise RuntimeError("could not determine data type of parameter $2")
+
+        monkeypatch.setattr(job_task_queue.pg_client, "allocate_item_id", _allocate())
+        monkeypatch.setattr(job_task_queue.pg_client, "create_durable_job_task", _boom)
+        monkeypatch.setattr(job_task_queue, "publish_job_stage", AsyncRecorder())
+
+        producer = FakeProducer()
+        request = CrawlRequest(
+            job_id="JOB-ESC", url="https://challenge.test/x", worker_type="surface"
+        )
+        assert await SURFACE.escalate_to_deep(producer, request, "http_403") is False
+        assert producer.sent == []
 
     async def test_surface_escalation_budget_exhausted(self, monkeypatch):
         monkeypatch.setattr(SURFACE.pg_client, "register_job_tasks", AsyncRecorder())
@@ -473,12 +583,13 @@ class TestSurfaceEscalation:
 
 class TestDarkEscalation:
     async def test_dark_republishes_as_deep(self, monkeypatch):
-        monkeypatch.setattr(DARK.pg_client, "register_job_tasks", AsyncRecorder())
+        durable_tasks = _mock_durable_queue(monkeypatch)
         producer = FakeProducer()
         request = CrawlRequest(job_id="JOB-ESC", url="http://x.onion/y", worker_type="dark")
         ok = await DARK.escalate_to_deep(producer, request, "anti_bot_challenge_detected")
         assert ok is True
         escalated = CrawlRequest(**json.loads(producer.sent[0][1]))
+        assert escalated.task_id == durable_tasks[0]["task_id"]
         assert escalated.worker_type == "deep"
         assert escalated.retry_count == 1
 
@@ -486,6 +597,30 @@ class TestDarkEscalation:
         assert DARK._detect_challenge("", 403) == "http_403"
         assert DARK._detect_challenge(CF_CHALLENGE_HTML, 200) == "anti_bot_challenge_detected"
         assert DARK._detect_challenge(REAL_HTML, 200) is None
+
+    def test_dark_detects_a_js_gate_shell(self):
+        """The onion target's gate must be recognized, not stored as the page.
+
+        Live (exploitivzcm5dawzhe6c32bbylyggbjvh5dyvsvb5lkuz5ptmunkmqd.onion):
+        every request answers 200 with a 13 KB /challenge/?return=/ shell titled
+        "Verify Humanity" and 15 characters of text. No pattern matched, the
+        shell was stored as content, and the job then failed on
+        insufficient_content while the real page was one browser render away.
+        """
+        gate_shell = (
+            '<html><head><title>Verify Humanity</title></head><body>'
+            '<div id="app"></div><form action="/challenge" method="post">'
+            '<script>window.challenge = true;</script></form></body></html>'
+        )
+        assert DARK._detect_challenge(gate_shell, 200) == "anti_bot_challenge_detected"
+
+    def test_dark_does_not_flag_ordinary_prose(self):
+        prose = (
+            '<html><body><p>A long article about how CAPTCHA vendors detect '
+            'automation, and why a human operator would see a challenge.</p>'
+            '</body></html>'
+        )
+        assert DARK._detect_challenge(prose, 200) is None
 
 
 class TestDeepChallengeDetection:

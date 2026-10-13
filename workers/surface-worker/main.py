@@ -183,7 +183,22 @@ async def escalate_to_deep(producer: AIOKafkaProducer, request: CrawlRequest, re
             "escalation_reason": reason,
         }
     )
-    await enqueue_job_task(producer, CONSUME_TOPIC, escalated_request, worker_type="deep")
+    try:
+        await enqueue_job_task(producer, CONSUME_TOPIC, escalated_request, worker_type="deep")
+    except Exception as exc:  # noqa: BLE001 - durability failure must not lose the page
+        # Returning False (rather than raising) hands the page back to the
+        # caller, which closes the site out as a recorded failure. Raising here
+        # aborted the request after the fetch, so the URL ended with no
+        # crawl_log row and no content: a silently dropped page is strictly
+        # worse than a visible failure. Seen in production: a database error in
+        # the durable outbox turned two Cloudflare challenge pages into
+        # nothing at all.
+        logger.error(
+            "Could not enqueue the DEEP task for %s (job %s): %s — closing the "
+            "site as an escalation failure instead of dropping it silently",
+            request.url, request.job_id, exc, exc_info=True,
+        )
+        return False
     logger.warning(
         f"Escalated job {request.job_id} ({request.url}) to DEEP worker "
         f"(reason={reason}, retry_count={escalated_request.retry_count})"

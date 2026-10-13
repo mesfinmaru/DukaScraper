@@ -51,9 +51,17 @@ async def enqueue_job_task(
         parent_task_id = getattr(request, "parent_task_id", None)
         request_url = getattr(request, "url", None)
         if parent_task_id and request_url:
-            dedupe_key = f"child:{job_id}:{topic}:{request_url}"
+            # The worker type belongs in the key. A page discovered by the crawl
+            # gets a `surface` task first; when it turns out to be a challenge the
+            # surface worker escalates the SAME url to `deep`, and without the
+            # worker in the key that escalation collided with the task it was
+            # derived from — the deep task was rejected (see the fallback lookup
+            # in create_durable_job_task) and the page was dropped. Measured on a
+            # depth-1 crawl of scrapingcourse.com, that silently lost
+            # `/cloudflare-challenge` and `/antibot-challenge`.
+            dedupe_key = f"child:{job_id}:{topic}:{assigned_worker}:{request_url}"
         elif hasattr(request, "item_id") and getattr(request, "item_id", None):
-            dedupe_key = f"item:{worker_type}:{getattr(request, 'item_id')}"
+            dedupe_key = f"item:{assigned_worker}:{getattr(request, 'item_id')}"
 
     task_id, created = await pg_client.create_durable_job_task(
         task_id=task_id,

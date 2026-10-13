@@ -153,3 +153,60 @@ class TestRequiredFieldSweep:
         el = _StubElement(name=f"x_{input_type}", input_type=input_type)
         await _run([el])
         assert el.filled == []
+
+class TestUnverifiedSignupIsNotReportedAsVerified:
+    """A signup whose verification could not be read must say so.
+
+    Live state of this deployment: the seed inbox Gmail OAuth answered
+    `invalid_grant` and IMAP_USERNAME/IMAP_PASSWORD were empty, so the
+    verification poller could never read the mail. The handler still returned
+    "Signup successful — verification email sent" and published the signup
+    stage as passed, so an unverified account looked like a verified one.
+    """
+
+    @pytest.mark.asyncio
+    async def test_message_names_the_missing_verification(self, monkeypatch):
+        handler = ash.AutoSignupHandler()
+
+        class _Cred:
+            @staticmethod
+            async def is_domain_registered(domain):
+                return False
+
+            @staticmethod
+            async def record_usage(*args, **kwargs):
+                return None
+
+            @staticmethod
+            async def store_site_credential(**kwargs):
+                return None
+
+        async def _signup_ok(*args, **kwargs):
+            return {
+                "success": True,
+                "message": "Signup successful — verification email sent",
+                "needs_verification": True,
+                "username": "duka12345",
+            }
+
+        async def _verification_failed(*args, **kwargs):
+            return False
+
+        monkeypatch.setattr(ash, "credential_service", _Cred)
+        monkeypatch.setattr(handler, "_try_signup", _signup_ok)
+        monkeypatch.setattr(handler, "_handle_verification", _verification_failed)
+
+        result = await handler.handle(
+            page=object(),
+            email="someone@example.test",
+            password="Duka@12345",
+            domain="example.test",
+            portal_config=None,
+            perform_verification=True,
+        )
+
+        assert result["success"] is True
+        assert result["needs_verification"] is True
+        assert result["verified"] is False
+        assert "NOT verified" in result["message"]
+        assert "verification email sent" not in result["message"]

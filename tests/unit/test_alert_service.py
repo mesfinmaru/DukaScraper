@@ -223,7 +223,7 @@ class TestNotifyAlertEmail:
         monkeypatch.setattr(settings, "ALERT_EMAILS_ENABLED", False)
         sent: list[str] = []
         monkeypatch.setattr(svc, "send_alert_email", AsyncMock(side_effect=sent.append))
-        assert await svc.notify_alert_email("JOB1", "ALR1") is False
+        assert await svc.notify_alert_email("JOB1", "ALR1") == []
         assert sent == []
 
     async def test_resolves_the_job_owner_and_sends(self, monkeypatch):
@@ -239,6 +239,8 @@ class TestNotifyAlertEmail:
                                               "llm_model": "m", "created_at": None}),
             get_job=AsyncMock(return_value={"user_id": "USR1"}),
             get_user=AsyncMock(return_value={"email": "ops@example.com"}),
+            alert_raised_by_job=AsyncMock(return_value=True),
+            list_admin_emails=AsyncMock(return_value=[]),
         )
         monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
         sent: dict = {}
@@ -246,7 +248,7 @@ class TestNotifyAlertEmail:
             svc, "send_alert_email",
             AsyncMock(side_effect=lambda e, s, b: sent.update(email=e, subject=s, body=b)),
         )
-        assert await svc.notify_alert_email("JOB1", "ALR1") is True
+        assert await svc.notify_alert_email("JOB1", "ALR1") == ["ops@example.com"]
         assert sent["email"] == "ops@example.com"
         assert "CRITICAL" in sent["subject"]
 
@@ -256,9 +258,14 @@ class TestNotifyAlertEmail:
         monkeypatch.setattr(settings, "ALERT_EMAILS_ENABLED", True)
         pg = SimpleNamespace(get_alert=AsyncMock(return_value=None))
         monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
-        assert await svc.notify_alert_email("JOB1", "ALR1") is False
+        assert await svc.notify_alert_email("JOB1", "ALR1") == []
 
-    async def test_crossed_job_ids_are_refused(self, monkeypatch):
+    async def test_an_alert_this_job_did_not_raise_is_refused(self, monkeypatch):
+        """Membership is the gate, not ``alerts.job_id``.
+
+        A shared threat card names the newest job in ``job_id``; a job that is
+        not among the raisers must not be able to email for it.
+        """
         from app.common.config.settings import settings
 
         monkeypatch.setattr(settings, "ALERT_EMAILS_ENABLED", True)
@@ -269,11 +276,12 @@ class TestNotifyAlertEmail:
                                               "summary": "", "entities": [],
                                               "analysis_source": "llm", "llm_model": "",
                                               "created_at": None}),
+            alert_raised_by_job=AsyncMock(return_value=False),
         )
         monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
         sent = AsyncMock()
         monkeypatch.setattr(svc, "send_alert_email", sent)
-        assert await svc.notify_alert_email("JOB1", "ALR1") is False
+        assert await svc.notify_alert_email("JOB1", "ALR1") == []
         sent.assert_not_called()
 
 

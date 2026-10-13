@@ -409,14 +409,12 @@ export function PageHeader({
   actions?: ReactNode
 }) {
   return (
-    <div className="page-header sticky top-14 z-20 mb-4 border-b border-slate-800/70 bg-[#050b08]/85 px-1 py-2 backdrop-blur-md sm:px-0 sm:py-3">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-        <div className="min-w-0">
-          <h1 className="text-xl font-bold tracking-tight text-slate-100 sm:text-2xl">{title}</h1>
-          {description && <p className="mt-1 max-w-2xl text-sm text-slate-400">{description}</p>}
-        </div>
-        {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
+    <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+      <div>
+        <h1 className="text-2xl font-bold tracking-tight text-slate-100">{title}</h1>
+        {description && <p className="mt-1 max-w-2xl text-sm text-slate-400">{description}</p>}
       </div>
+      {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
     </div>
   )
 }

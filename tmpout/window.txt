@@ -1,0 +1,47 @@
+done
+01 INFO aiohttp.access 172.18.0.15 [11/Oct/2026:22:36:01 +0000] "GET /metrics HTTP/1.1" 200 860 "-" "Prometheus/3.13.2"
+22:36:01 WARN __main__ Cloudflare challenge did not resolve within 25.0s
+22:36:01 WARN __main__ Cloudflare challenge did not resolve.
+22:36:05 INFO __main__ [JOB1791758059393] Challenge still present after solver . waiting for auto-resolve
+22:36:10 INFO __main__ [JOB1791758059393] Verification passed but redirect never fired . forcing reload
+22:36:17 INFO aiohttp.access 172.18.0.15 [11/Oct/2026:22:36:16 +0000] "GET /metrics HTTP/1.1" 200 860 "-" "Prometheus/3.13.2"
+22:36:29 INFO __main__ [JOB1791758059393] Challenge did not auto-resolve within patience budget
+22:36:32 INFO aiohttp.access 172.18.0.15 [11/Oct/2026:22:36:31 +0000] "GET /metrics HTTP/1.1" 200 860 "-" "Prometheus/3.13.2"
+22:36:49 INFO aiohttp.access 172.18.0.15 [11/Oct/2026:22:36:48 +0000] "GET /metrics HTTP/1.1" 200 860 "-" "Prometheus/3.13.2"
+22:37:12 INFO aiohttp.access 172.18.0.15 [11/Oct/2026:22:37:05 +0000] "GET /metrics HTTP/1.1" 200 860 "-" "Prometheus/3.13.2"
+22:37:12 WARN aiokafka.consumer.group_coor Marking the coordinator dead (node 1)for group deep-worker-group.
+22:37:12 WARN aiokafka.consumer.group_coor Auto offset commit failed: [Error 7] RequestTimedOutError
+22:38:15 INFO aiohttp.access 172.18.0.15 [11/Oct/2026:22:37:42 +0000] "GET /metrics HTTP/1.1" 200 860 "-" "Prometheus/3.13.2"
+22:39:10 ERRO aiokafka.consumer.group_coor Error sending HeartbeatRequest to node 1 [[Error 7] RequestTimedOutError] -- marking coordinator dead
+22:39:12 WARN aiokafka.consumer.group_coor Marking the coordinator dead (node 1)for group deep-worker-group.
+22:39:18 ERRO aiokafka.consumer.group_coor Heartbeat send request failed: [Error 7] RequestTimedOutError. Will retry.
+22:39:21 ERRO aiokafka.consumer.group_coor Heartbeat session expired - marking coordinator dead
+22:39:31 ERRO aiokafka.consumer.group_coor Error sending OffsetCommitRequest to node 1 [[Error 7] RequestTimedOutError] -- marking coordinator dead
+22:39:34 WARN aiokafka.consumer.group_coor Auto offset commit failed: [Error 7] RequestTimedOutError
+22:39:34 ERRO aiokafka.consumer.fetcher Failed fetch messages from 1: [Error 7] RequestTimedOutError
+22:41:19 ERRO aiokafka Unable connect to node with id 1: 
+22:41:19 ERRO aiokafka.consumer.fetcher Failed fetch messages from 1: NodeNotReadyError: Attempt to send a request to node which is not ready (node id 1).
+22:41:20 ERRO __main__ [JOB1791758059393] Deep worker page budget exceeded (240s) . site abandoned (url=https://www.scrapingcourse.com/cloudflare-challenge)
+22:41:21 INFO workers.common [JOB1791758059393] Task settled in 0.84s
+22:41:21 ERRO aiokafka.consumer.group_coor OffsetCommit failed for group deep-worker-group due to group error ([Error 25] UnknownMemberIdError: deep-worker-group), will rejoin
+22:41:21 ERRO aiokafka.consumer.group_coor OffsetCommit failed for group deep-worker-group due to group error ([Error 25] UnknownMemberIdError: deep-worker-group), will rejoin
+22:41:21 ERRO aiokafka.consumer.group_coor OffsetCommit failed for group deep-worker-group due to group error ([Error 25] UnknownMemberIdError: deep-worker-group), will rejoin
+22:41:21 ERRO aiokafka.consumer.group_coor OffsetCommit failed for group deep-worker-group due to group error ([Error 25] UnknownMemberIdError: deep-worker-group), will rejoin
+22:41:21 ERRO aiokafka.consumer.group_coor OffsetCommit failed for group deep-worker-group due to group error ([Error 25] UnknownMemberIdError: deep-worker-group), will rejoin
+22:41:21 ERRO aiokafka.consumer.group_coor OffsetCommit failed for group deep-worker-group due to group error ([Error 25] UnknownMemberIdError: deep-worker-group), will rejoin
+22:41:21 ERRO aiokafka.consumer.group_coor OffsetCommit failed for group deep-worker-group due to group error ([Error 25] UnknownMemberIdError: deep-worker-group), will rejoin
+22:41:21 ERRO aiokafka.consumer.group_coor OffsetCommit failed for group deep-worker-group due to group error ([Error 25] UnknownMemberIdError: deep-worker-group), will rejoin
+22:41:21 ERRO aiokafka.consumer.group_coor OffsetCommit failed for group deep-worker-group due to group error ([Error 25] UnknownMemberIdError: deep-worker-group), will rejoin
+22:41:21 ERRO aiokafka.consumer.group_coor OffsetCommit failed for group deep-worker-group due to group error ([Error 25] UnknownMemberIdError: deep-worker-group), will rejoin
+22:41:21 WARN aiokafka.consumer.group_coor Auto offset commit failed: [Error 25] UnknownMemberIdError: deep-worker-group
+22:41:21 WARN aiokafka.consumer.group_coor Heartbeat failed: local member_id was not recognized; resetting and re-joining group
+22:41:21 ERRO aiokafka.consumer.group_coor Heartbeat session expired - marking coordinator dead
+22:41:21 WARN aiokafka.consumer.group_coor Marking the coordinator dead (node 1)for group deep-worker-group.
+22:41:22 INFO __main__ Processing job JOB1791757093477 [en] depth=0/5 via browser for URL: https://www.scrapingcourse.com/login/cf-antibot
+22:41:23 INFO __main__ [JOB1791757093477] Navigating to: https://www.scrapingcourse.com/login/cf-antibot
+22:41:23 ERRO __main__ [JOB1791758059393] Deep worker page budget exceeded (240s) . site abandoned (url=https://www.scrapingcourse.com/login/cf-antibot)
+22:41:23 ERRO __main__ [JOB1791758059393] Deep worker page budget exceeded (240s) . site abandoned (url=https://www.scrapingcourse.com/antibot-challenge)
+22:41:23 INFO workers.common [JOB1791758059393] Task settled in 0.02s
+22:41:23 INFO workers.common [JOB1791758059393] Task settled in 0.09s
+22:41:29 INFO __main__ [JOB1791757093477] . [after_dom_ready] url=https://www.scrapingcourse.com/login/cf-antibot title='Just a moment...' html=28959 chars rendered=270 chars
+22:41:29 INFO __main__ [JOB1791757093477] Cloudflare challenge detected . running solver .

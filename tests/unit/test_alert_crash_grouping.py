@@ -379,7 +379,7 @@ class TestSystemAlertEmail:
         from app.common.config.settings import settings
 
         monkeypatch.setattr(settings, "ALERT_EMAILS_ENABLED", False)
-        pg = _install_pg(monkeypatch, _incident_row())
+        _install_pg(monkeypatch, _incident_row())
         sent = AsyncMock()
         monkeypatch.setattr(svc, "send_alert_email", sent)
         assert await svc.notify_system_alert_email("A1", 1, 0) == 0
@@ -412,10 +412,18 @@ class TestSystemAlertEmail:
 
 
 class TestThreatEmailRecipients:
-    """Threat notifications go only to the affected job's owner."""
+    """Threat notifications reach the affected job's owner *and* the admins.
+
+    These assertions used to pin the opposite rule (owner only, and the admin
+    list never even looked up). That was the behaviour being corrected: an
+    administrator's feed showed findings nobody had been mailed about, and a
+    user whose crawl found a threat the administrator had already collected was
+    told nothing. System incidents stay administrator-only, which
+    ``TestSystemAlertEmail`` above still enforces.
+    """
 
     @staticmethod
-    def _threat_pg(owner_email, admins, severity=5):
+    def _threat_pg(owner_email, admins, severity=5, raised_by_job=True, job=None):
         return SimpleNamespace(
             get_alert=AsyncMock(return_value={
                 "alert_id": "A1", "job_id": "JOB1", "item_id": "I1",
@@ -424,47 +432,86 @@ class TestThreatEmailRecipients:
                 "entities": [], "analysis_source": "llm", "llm_model": "m",
                 "created_at": None,
             }),
-            get_job=AsyncMock(return_value={"user_id": "USR1"}),
+            get_job=AsyncMock(return_value=job if job is not None else {"user_id": "USR1"}),
             get_user=AsyncMock(return_value={"email": owner_email}),
+            alert_raised_by_job=AsyncMock(return_value=raised_by_job),
             list_admin_emails=AsyncMock(return_value=admins),
         )
 
+    @staticmethod
+    def _capture(monkeypatch) -> list[str]:
+        sent: list[str] = []
+        monkeypatch.setattr(
+            svc, "send_alert_email",
+            AsyncMock(side_effect=lambda e, s, b: sent.append(e)),
+        )
+        return sent
+
     @pytest.mark.parametrize("severity", [4, 5])
-    async def test_only_job_owner_is_notified(self, monkeypatch, severity):
+    async def test_owner_and_admins_are_both_notified(self, monkeypatch, severity):
         _enable_emails(monkeypatch)
         pg = self._threat_pg("owner@example.com", ["admin@example.com"], severity)
         monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
-        sent: list[str] = []
-        monkeypatch.setattr(
-            svc, "send_alert_email",
-            AsyncMock(side_effect=lambda e, s, b: sent.append(e)),
-        )
-        assert await svc.notify_alert_email("JOB1", "A1") is True
-        assert sent == ["owner@example.com"]
-        pg.list_admin_emails.assert_not_called()
+        sent = self._capture(monkeypatch)
+        assert await svc.notify_alert_email("JOB1", "A1") == [
+            "owner@example.com", "admin@example.com",
+        ]
+        assert sent == ["owner@example.com", "admin@example.com"]
+        pg.list_admin_emails.assert_awaited()
 
-    async def test_job_owner_is_not_duplicated_or_broadened_to_admins(self, monkeypatch):
+    async def test_an_admin_owner_is_emailed_once(self, monkeypatch):
+        """The common case — an administrator crawling their own job — is one
+        person, so one email, however the address is cased."""
         _enable_emails(monkeypatch)
-        pg = self._threat_pg("boss@example.com", ["boss@example.com", "other@example.com"])
-        monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
-        sent: list[str] = []
-        monkeypatch.setattr(
-            svc, "send_alert_email",
-            AsyncMock(side_effect=lambda e, s, b: sent.append(e)),
+        pg = self._threat_pg(
+            "Boss@example.com", ["boss@example.com", "other@example.com"]
         )
+        monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
+        sent = self._capture(monkeypatch)
         await svc.notify_alert_email("JOB1", "A1")
-        assert sent == ["boss@example.com"]
-        pg.list_admin_emails.assert_not_called()
+        assert sent == ["Boss@example.com", "other@example.com"]
 
-    async def test_owner_delivery_failure_does_not_email_other_users(self, monkeypatch):
+    async def test_a_job_with_no_owner_still_reaches_the_admins(self, monkeypatch):
+        """A job that vanished must not silence its alert."""
+        _enable_emails(monkeypatch)
+        pg = self._threat_pg("", ["admin@example.com"])
+        pg.get_job = AsyncMock(return_value=None)
+        monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
+        assert await svc.notify_alert_email("JOB1", "A1") == ["admin@example.com"]
+
+    async def test_one_bad_mailbox_does_not_stop_the_other_recipients(self, monkeypatch):
         _enable_emails(monkeypatch)
         pg = self._threat_pg("owner@example.com", ["admin@example.com"])
         monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
-        sent = AsyncMock(side_effect=RuntimeError("owner mailbox unavailable"))
-        monkeypatch.setattr(svc, "send_alert_email", sent)
-        assert await svc.notify_alert_email("JOB1", "A1") is False
-        sent.assert_awaited_once()
-        pg.list_admin_emails.assert_not_called()
+
+        async def flaky(email, subject, body):
+            if email == "owner@example.com":
+                raise RuntimeError("owner mailbox unavailable")
+
+        monkeypatch.setattr(svc, "send_alert_email", AsyncMock(side_effect=flaky))
+        assert await svc.notify_alert_email("JOB1", "A1") == ["admin@example.com"]
+
+    async def test_an_alert_with_no_recipients_sends_nothing(self, monkeypatch):
+        _enable_emails(monkeypatch)
+        pg = self._threat_pg("", [])
+        monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
+        sent = self._capture(monkeypatch)
+        assert await svc.notify_alert_email("JOB1", "A1") == []
+        assert sent == []
+
+    async def test_an_alert_this_job_did_not_raise_is_refused(self, monkeypatch):
+        """Membership decides, not ``alerts.job_id``.
+
+        A shared threat card names the newest raising job in ``job_id``, so
+        checking that column would drop the email for a job that had already
+        been overtaken by a concurrent crawl of the same site.
+        """
+        _enable_emails(monkeypatch)
+        pg = self._threat_pg("owner@example.com", ["admin@example.com"], raised_by_job=False)
+        monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
+        sent = self._capture(monkeypatch)
+        assert await svc.notify_alert_email("JOB1", "A1") == []
+        assert sent == []
 
     async def test_disabled_switch_is_a_no_op(self, monkeypatch):
         from app.common.config.settings import settings
@@ -474,5 +521,25 @@ class TestThreatEmailRecipients:
         monkeypatch.setattr("app.storage.postgres.client.pg_client", pg, raising=True)
         sent = AsyncMock()
         monkeypatch.setattr(svc, "send_alert_email", sent)
-        assert await svc.notify_alert_email("JOB1", "A1") is False
+        assert await svc.notify_alert_email("JOB1", "A1") == []
         sent.assert_not_called()
+
+
+class TestAlertRecipients:
+    """The recipient list itself: order, de-duplication, empty addresses."""
+
+    def test_owner_first_then_admins(self):
+        assert svc.alert_recipients("o@x.com", ["a@x.com", "b@x.com"]) == [
+            "o@x.com", "a@x.com", "b@x.com",
+        ]
+
+    def test_duplicates_collapse_case_insensitively(self):
+        assert svc.alert_recipients("OPS@x.com", ["ops@x.com", "ops@X.com"]) == [
+            "OPS@x.com",
+        ]
+
+    def test_blank_addresses_are_dropped(self):
+        assert svc.alert_recipients("  ", ["", "a@x.com"]) == ["a@x.com"]
+
+    def test_no_recipients_is_an_empty_list(self):
+        assert svc.alert_recipients("", []) == []

@@ -85,6 +85,17 @@ MAX_RETRY_COUNT = 3  # Circuit-breaker on escalation loops
 CHALLENGE_PATTERNS = [
     r'checking\s+your\s+browser',
     r'verify\s+you\s+are\s+human',
+    # JS-gate shells that hand out no content until the browser runs their
+    # script. Measured live on
+    # exploitivzcm5dawzhe6c32bbylyggbjvh5dyvsvb5lkuz5ptmunkmqd.onion: the site
+    # answers every request with a 13 KB /challenge/?return=/ shell titled
+    # "Verify Humanity" (15 characters of text). httpx fetched the shell, no
+    # pattern matched, and the gate was stored as if it were the page — the job
+    # then failed with "insufficient_content" while the real content was one
+    # browser render away.
+    r'verify\s+human(?:ity)?',
+    r'human\s+verification',
+    r'prove\s+you.{0,12}human',
     r'attention\s+required',
     r'just\s+a\s+moment',
     r'cf-challenge|challenge-platform',
@@ -577,6 +588,31 @@ async def process_request(
     if validation.status == "needs_review":
         # Only escalate actual anti-bot challenges — not insufficient content
         # on .onion sites (httpx already fetched it, browser can't help)
+        if validation.reason == "insufficient_content" and _CHALLENGE_RE.search(html or ""):
+            # Thin text AND a challenge marker: this is a JS gate shell, not a
+            # content page. Measured on the .onion target above — the shell is
+            # 13 KB with 15 characters of text, so httpx can only return the
+            # gate, while the browser worker can run the challenge script and
+            # reach the real page. Storing the shell produced a failed job and
+            # no content; escalating is the only path that can succeed.
+            logger.warning(
+                "[%s] Thin page with a challenge marker (%s) — escalating to "
+                "DEEP worker instead of storing the gate",
+                request.job_id, validation.reason,
+            )
+            await pg_client.record_crawl_log(
+                request.job_id, item_id, final_url, WORKER_TYPE,
+                "anti_bot_challenge_detected", "escalated", request.retry_count,
+            )
+            if await escalate_to_deep(
+                producer, request, "anti_bot_challenge_detected"
+            ):
+                return
+            await publish_job_stage(
+                job_id=request.job_id, url=request.url, stage="site_finished",
+                state="failed", detail="Escalation exhausted: anti_bot_challenge_detected",
+            )
+            return
         if validation.reason == "insufficient_content":
             logger.info(
                 "[%s] Page has insufficient extracted text (%s) — proceeding with raw HTML",

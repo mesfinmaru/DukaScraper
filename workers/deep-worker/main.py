@@ -217,8 +217,55 @@ def _resolve_camoufox_limit() -> int:
 
 
 _camoufox_slots = asyncio.Semaphore(_resolve_camoufox_limit())
+# Measured, not guessed. One headful Camoufox over this container's Xvfb costs
+# ~650 MiB of container memory (606 MiB -> 1259 MiB on launch) with a 437 MiB
+# peak Firefox process tree, and launched + loaded a page + closed in 14.9s.
+# See tmpout/camoufox_memory_probe.py. The old 1400 MiB floor therefore refused
+# fallbacks that would plainly have fit: a depth-1 crawl of scrapingcourse.com
+# logged "Camoufox fallback skipped at 1305 MiB available; minimum is 1400 MiB"
+# and failed pages on the interstitial that the same box cleared minutes
+# earlier. 900 MiB keeps ~250 MiB of headroom above the real peak while still
+# refusing a launch that cannot fit.
 CAMOUFOX_MIN_AVAILABLE_MEMORY_MB = max(
-    0, int(os.getenv("DEEP_CAMOUFOX_MIN_AVAILABLE_MEMORY_MB", "1400"))
+    0, int(os.getenv("DEEP_CAMOUFOX_MIN_AVAILABLE_MEMORY_MB", "900"))
+)
+
+# How long one fingerprint attempt may take, launch included. The default used
+# to be 75s, which is shorter than a headful Firefox launch (~20-30s under
+# Xvfb) plus a managed-challenge poll: measured on scrapingcourse.com, every
+# attempt was killed mid-verification with "Camoufox attempt N exceeded 75s
+# cap", so the browser never got to finish a challenge it was passing. The cap
+# still exists — one stuck browser must not hold a slot forever — but it now
+# leaves room for the work.
+CAMOUFOX_ATTEMPT_CAP_SECONDS: float = max(
+    60.0, float(os.getenv("DEEP_CAMOUFOX_ATTEMPT_CAP_SECONDS", "120"))
+)
+
+# How long to queue behind another in-flight fallback before giving up. This
+# must outlast one full attempt by whichever job holds the slot, or the third
+# concurrent challenge job always loses: measured with 13 jobs at once, the
+# `/antibot-challenge` page failed with "No Camoufox slot free within 30s" and
+# then reported "Camoufox fallback FAILED", although Camoufox never ran.
+#
+# 170s was still too short: the holder of the slot may need a whole ATTEMPT
+# SEQUENCE (max_retries x CAMOUFOX_ATTEMPT_CAP_SECONDS = 3 x 120s), and on a
+# depth-1 crawl of scrapingcourse.com the three Cloudflare pages queued behind
+# each other, two gave up with "No Camoufox slot free within 170s" and the job
+# failed them on the interstitial — while a sibling page had just proved the
+# same browser clears the same challenge. Queue time is credited back to the
+# waiting page (see _PageBudget), so waiting longer costs that page nothing but
+# wall time.
+CAMOUFOX_SLOT_WAIT_SECONDS: float = max(
+    30.0, float(os.getenv("DEEP_CAMOUFOX_SLOT_WAIT_SECONDS", "360"))
+)
+
+# How long to wait for concurrent browsers to release memory before refusing a
+# fallback for lack of RAM (see _acquire_camoufox_slot).
+CAMOUFOX_MEMORY_WAIT_ATTEMPTS: int = max(
+    0, int(os.getenv("DEEP_CAMOUFOX_MEMORY_WAIT_ATTEMPTS", "6"))
+)
+CAMOUFOX_MEMORY_WAIT_INTERVAL: float = max(
+    0.0, float(os.getenv("DEEP_CAMOUFOX_MEMORY_WAIT_INTERVAL", "5"))
 )
 PORTAL_HANDLER_TIMEOUT_SECONDS = float(
     os.getenv("DEEP_PORTAL_HANDLER_TIMEOUT_SECONDS", "90")
@@ -238,30 +285,66 @@ def _available_memory_mb() -> int | None:
 
 
 async def _acquire_camoufox_slot(job_id: str) -> bool:
-    """Acquire a fallback slot only when another browser fits in RAM."""
+    """Acquire a fallback slot only when another browser fits in RAM.
+
+    Waiting is the cheap outcome: the alternative is a certain failure. The wait
+    is bounded by what this job can still afford, so a page near its budget
+    deadline gives up instead of stalling past it.
+    """
+    queued_at = time.monotonic()
+    wait_for_slot = CAMOUFOX_SLOT_WAIT_SECONDS
+    remaining = _remaining_message_budget()
+    if remaining is not None:
+        wait_for_slot = min(wait_for_slot, max(5.0, remaining - 20.0))
     try:
-        await asyncio.wait_for(_camoufox_slots.acquire(), timeout=30.0)
+        await asyncio.wait_for(_camoufox_slots.acquire(), timeout=wait_for_slot)
     except (asyncio.TimeoutError, TimeoutError):
+        _credit_message_budget(time.monotonic() - queued_at)
         logger.warning(
-            "[%s] No Camoufox slot free within 30s — returning the best "
+            "[%s] No Camoufox slot free within %.0fs — returning the best "
             "Patchright content",
-            job_id,
+            job_id, wait_for_slot,
         )
         return False
 
+    # Memory is measured with a bounded retry rather than once. A whole-site
+    # crawl runs several browsers at the same time, so the first reading is
+    # taken at the worst possible moment — right after a sibling browser was
+    # launched — while the memory it is holding is released again when that
+    # sibling closes. Measured on a depth-1 crawl of scrapingcourse.com:
+    # `/login/cf-antibot` was refused at 1305 MiB (minimum 1400) and failed on
+    # the interstitial, although the same page cleared in ~30s minutes earlier.
+    # Waiting here is bounded and cheap; failing is not.
     available = _available_memory_mb()
     if (
         available is not None
         and CAMOUFOX_MIN_AVAILABLE_MEMORY_MB
         and available < CAMOUFOX_MIN_AVAILABLE_MEMORY_MB
     ):
+        for _ in range(CAMOUFOX_MEMORY_WAIT_ATTEMPTS):
+            await asyncio.sleep(CAMOUFOX_MEMORY_WAIT_INTERVAL)
+            available = _available_memory_mb()
+            if available is None or available >= CAMOUFOX_MIN_AVAILABLE_MEMORY_MB:
+                break
+    if (
+        available is not None
+        and CAMOUFOX_MIN_AVAILABLE_MEMORY_MB
+        and available < CAMOUFOX_MIN_AVAILABLE_MEMORY_MB
+    ):
         _camoufox_slots.release()
+        _credit_message_budget(time.monotonic() - queued_at)
         logger.warning(
             "[%s] Camoufox fallback skipped at %d MiB available; "
-            "minimum is %d MiB",
+            "minimum is %d MiB (waited %.0fs for siblings to release memory)",
             job_id, available, CAMOUFOX_MIN_AVAILABLE_MEMORY_MB,
+            CAMOUFOX_MEMORY_WAIT_ATTEMPTS * CAMOUFOX_MEMORY_WAIT_INTERVAL,
         )
         return False
+    # Waiting for RAM is queuing for the same shared browser, so it is credited
+    # back too. Without this a page that waited 30s for a sibling browser to
+    # close started its attempt with 30s less budget than a page that arrived
+    # when memory was free — the difference between clearing and timing out.
+    _credit_message_budget(time.monotonic() - queued_at)
     logger.info(
         "[%s] Camoufox slot acquired with %s MiB available",
         job_id, available if available is not None else "unknown",
@@ -381,6 +464,10 @@ def _get_camoufox_profile(attempt: int) -> dict[str, object]:
 #: Cached result of the one-off geoip pre-flight. None means "not probed yet".
 _geoip_probe_result: bool | None = None
 
+#: The pre-flight's geolocation payload, kept so the timezone can be read
+#: without a second lookup inside the solve path.
+_geoip_geolocation: dict[str, object] | None = None
+
 
 def camoufox_geoip_usable() -> bool:
     """One-off check that `geoip=True` will actually work in this process.
@@ -395,14 +482,23 @@ def camoufox_geoip_usable() -> bool:
     built without network access to the MaxMind mirror has maxminddb installed
     and no database, and only the real call distinguishes the two.
     """
-    global _geoip_probe_result
+    global _geoip_probe_result, _geoip_geolocation
     if _geoip_probe_result is not None:
         return _geoip_probe_result
     try:
         from camoufox.geolocation import get_geolocation
         from camoufox.utils import public_ip
 
-        get_geolocation(public_ip())
+        geolocation = get_geolocation(public_ip())
+        # Camoufox returns a `camoufox.locales.Geolocation` dataclass (fields,
+        # not mapping entries), so normalize to the single field this worker
+        # needs rather than assuming a dict shape.
+        zone = (
+            geolocation.get("timezone")
+            if isinstance(geolocation, dict)
+            else getattr(geolocation, "timezone", None)
+        )
+        _geoip_geolocation = {"timezone": str(zone)} if zone else None
         _geoip_probe_result = True
         logger.info("Camoufox geoip ready — browser timezone will follow the egress IP")
     except Exception as exc:
@@ -413,6 +509,59 @@ def camoufox_geoip_usable() -> bool:
             exc,
         )
     return _geoip_probe_result
+
+
+def camoufox_geoip_timezone() -> str | None:
+    """The egress IP's IANA timezone, from the cached geoip pre-flight.
+
+    Returns None when nothing has been probed yet, or when geoip cannot resolve
+    a zone (no database, no network, no timezone in the payload). Callers must
+    keep their old behaviour in that case rather than guess — and, importantly,
+    this never triggers the probe itself: the lookup belongs at startup, not
+    inside a job's solve path.
+    """
+    if not _geoip_geolocation:
+        return None
+    zone = _geoip_geolocation.get("timezone")
+    return str(zone) if zone else None
+
+
+def _timezone_offset_minutes(zone: str) -> int | None:
+    """Current UTC offset of *zone*, or None when it cannot be resolved."""
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        offset = datetime.now(ZoneInfo(zone)).utcoffset()
+        return int(offset.total_seconds() // 60) if offset is not None else None
+    except Exception:
+        return None
+
+
+def _profile_timezone_contradicts_egress(profile_timezone: str) -> bool:
+    """Whether a profile's clock disagrees with the egress IP's own zone.
+
+    Cloudflare fingerprints the pair. A window that reports a timezone the
+    request's network does not belong to is one of the strongest bot signals
+    there is — and that is exactly this deployment: the egress is in Ethiopia
+    (Africa/Addis_Ababa, UTC+3) while the first Camoufox profile ships a
+    Windows/en-US fingerprint with an America/New_York clock (UTC-4). `auto`
+    mode used the profile's clock on attempt 1 and only reached for geoip on
+    attempt 2, so the first — and most valuable — attempt was guaranteed to be
+    rejected, then killed at the cap.
+
+    Comparing *offsets* rather than names keeps the fast, network-free path for
+    a deployment whose profiles already agree with its egress (the reason geoip
+    was lazy in the first place).
+    """
+    egress_zone = camoufox_geoip_timezone()
+    if not egress_zone:
+        return False
+    profile_offset = _timezone_offset_minutes(profile_timezone)
+    egress_offset = _timezone_offset_minutes(egress_zone)
+    if profile_offset is None or egress_offset is None:
+        return profile_timezone.strip().lower() != egress_zone.strip().lower()
+    return profile_offset != egress_offset
 
 
 def _geoip_mode() -> str:
@@ -438,10 +587,39 @@ def _geoip_mode() -> str:
     return "auto"
 
 
+# Dark-network TLDs. A .onion page is only reachable through Tor, so the stealth
+# fallback has to be told to use the same proxy the job's Chromium context does.
+_DARK_WEB_SUFFIXES = (".onion", ".i2p", ".loki", ".zeronet")
+
+
+def _dark_web_proxy_for(url: str) -> dict[str, str] | None:
+    """Playwright/Camoufox proxy dict for a dark-web target, else None.
+
+    Without this the Camoufox fallback launched a browser with no proxy and
+    therefore could never load the page it was launched for: a .onion host does
+    not resolve outside Tor. The dark worker escalates gate shells on .onion
+    services to this worker (measured on the target in the docstring of
+    ``_html_is_js_gate_shell``), so a proxy-less fallback there was a guaranteed
+    failure dressed up as a challenge that could not be cleared.
+    """
+    try:
+        from urllib.parse import urlparse
+
+        hostname = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return None
+    if not hostname.endswith(_DARK_WEB_SUFFIXES):
+        return None
+    if not shared_proxy_manager.is_active:
+        return None
+    return shared_proxy_manager.get_browser_proxy()
+
+
 def _camoufox_launch_kwargs(
     profile: dict[str, object],
     webgl_config: tuple[str, str] | None,
     attempt: int = 0,
+    proxy: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Build the AsyncCamoufox kwargs that make the fingerprint self-consistent.
 
@@ -476,9 +654,36 @@ def _camoufox_launch_kwargs(
     }
     if webgl_config:
         kwargs["webgl_config"] = webgl_config
+    if proxy:
+        # Camoufox is Playwright-based and takes the same proxy dict shape as the
+        # job's Chromium context. Required for .onion targets — see
+        # _dark_web_proxy_for.
+        kwargs["proxy"] = proxy
 
     mode = _geoip_mode()
     wants_geoip = mode == "on" or (mode == "auto" and attempt > 0)
+    # Reads the *cached* pre-flight result (populated once at startup) instead
+    # of calling camoufox_geoip_usable(), so a job's solve path never pays the
+    # lookup: with nothing probed yet this is a no-op and the behaviour is
+    # byte-for-byte the old one.
+    if mode == "auto" and not wants_geoip and _geoip_probe_result and _geoip_geolocation:
+        # `auto` keeps attempt 1 offline on the assumption that the profile's
+        # own locale/timezone pair is coherent with the network. When it is not
+        # — i.e. the profile's clock contradicts the egress IP's zone — that
+        # attempt would be rejected on the fingerprint alone, so spend the
+        # geoip lookup instead of spending the attempt.
+        _profile_zone = str(
+            settings.DEEP_BROWSER_TIMEZONE
+            or profile.get("timezone")
+            or settings.browser_timezone()
+        )
+        if _profile_timezone_contradicts_egress(_profile_zone):
+            wants_geoip = True
+            logger.info(
+                "Camoufox geoip promoted on attempt %d: profile timezone %s "
+                "contradicts the egress IP's zone (%s)",
+                attempt + 1, _profile_zone, camoufox_geoip_timezone(),
+            )
     if wants_geoip and camoufox_geoip_usable():
         # IP-derived zone/locale/geolocation; do not pass a conflicting locale
         # on top, or the two sources disagree and the mismatch is detectable.
@@ -531,10 +736,37 @@ _camoufox_probe_failed: bool = False
 _camoufox_repair_attempted: bool = False
 _camoufox_repair_lock: asyncio.Lock | None = None
 
-# Wall-clock deadline of the message currently being processed, or None when
-# called outside a message task. Used to keep optional work (such as a browser
-# repair) from consuming the page budget the job still needs.
-_message_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+class _PageBudget:
+    """Wall-clock budget for one message, extendable while it waits in a queue.
+
+    A page's budget should measure the work that page itself needs. Waiting in
+    line for the one shared, memory-bound Camoufox browser is NOT that page's
+    work: on a depth-1 crawl of scrapingcourse.com twelve pages arrived at
+    once, four needed the stealth fallback, only two browsers fit in RAM, and
+    the pages at the back of the queue died on "page budget exceeded" while
+    their already-cleared content sat unused. Queue time is therefore credited
+    back (see ``_credit_message_budget``) so every page still gets its full
+    budget of actual browser work.
+    """
+
+    __slots__ = ("_deadline",)
+
+    def __init__(self, budget_seconds: float) -> None:
+        self._deadline = time.monotonic() + budget_seconds
+
+    def remaining(self) -> float:
+        return self._deadline - time.monotonic()
+
+    def credit(self, seconds: float) -> None:
+        """Hand *seconds* of shared-resource queue time back to this page."""
+        if seconds > 0:
+            self._deadline += seconds
+
+
+# Budget of the message currently being processed, or None when called outside
+# a message task. Used to keep optional work (such as a browser repair) from
+# consuming the page budget the job still needs.
+_message_deadline: contextvars.ContextVar[_PageBudget | None] = contextvars.ContextVar(
     "deep_message_deadline", default=None
 )
 
@@ -656,10 +888,22 @@ async def ensure_camoufox_browser(job_id: str = "startup") -> bool:
 
 def _remaining_message_budget() -> float | None:
     """Seconds left in the current message's page budget, or None if unknown."""
-    deadline = _message_deadline.get()
-    if deadline is None:
+    budget = _message_deadline.get()
+    if budget is None:
         return None
-    return deadline - time.monotonic()
+    return budget.remaining()
+
+
+def _credit_message_budget(seconds: float) -> None:
+    """Give *seconds* spent queueing for a shared resource back to this page.
+
+    Called by the Camoufox slot gate: with several challenge pages in flight the
+    browser is the bottleneck, and a page's own budget must not be spent waiting
+    for a slot another page is holding.
+    """
+    budget = _message_deadline.get()
+    if budget is not None:
+        budget.credit(seconds)
 
 
 # =========================================================================
@@ -833,6 +1077,59 @@ def _html_is_challenge_interstitial(html: str) -> bool:
     return any(marker.lower() in lowered for marker in _CF_CHALLENGE_STRONG_MARKERS)
 
 
+# Text that a JS anti-bot gate uses to say "there is no page until you run my
+# script". Deliberately generic — the same shell family appears on clearnet
+# sites and on .onion services (the dark worker escalates them here).
+_JS_GATE_MARKERS: tuple[str, ...] = (
+    "verify humanity",
+    "verify you are human",
+    "verifying you are human",
+    "human verification",
+    "prove you are human",
+    "checking your browser",
+    "just a moment",
+    "attention required",
+    "enable javascript",
+)
+
+
+# A gate shell carries almost no text: the real content only exists after the
+# script runs. Below this many visible characters AND a gate marker means the
+# document is the gate, not the page.
+_JS_GATE_MAX_TEXT_CHARS = 120
+
+
+def _html_is_js_gate_shell(html: str) -> bool:
+    """True when the document is a JS anti-bot gate rather than a page.
+
+    Measured live on
+    exploitivzcm5dawzhe6c32bbylyggbjvh5dyvsvb5lkuz5ptmunkmqd.onion: every
+    request is answered with a 13 KB ``/challenge/?return=/`` shell titled
+    "Verify Humanity" whose whole visible text is 15 characters. The dark worker
+    recognizes the gate and escalates the URL to this worker — which then stored
+    the shell as a completed item (33 chars) and reported the job `completed`,
+    so neither the gate nor the missing content was visible anywhere.
+
+    Requires a gate marker AND near-zero visible text, so an article that
+    quotes "just a moment" or ships a Turnstile widget on a real page is left
+    alone.
+    """
+    if not html:
+        return False
+    lowered = html.lower()
+    if not any(marker in lowered for marker in _JS_GATE_MARKERS):
+        return False
+    try:
+        from bs4 import BeautifulSoup
+
+        text = BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
+    except Exception:
+        text = re.sub(r"<[^>]+>", " ", re.sub(
+            r"<script.*?</script>|<style.*?</style>", " ", html, flags=re.S | re.I
+        ))
+    return len(re.sub(r"\s+", " ", text).strip()) < _JS_GATE_MAX_TEXT_CHARS
+
+
 def _html_is_still_challenge_page(html: str) -> bool:
     """Return whether captured HTML is still a Cloudflare challenge
     interstitial — including the transitional post-verification screen
@@ -859,6 +1156,127 @@ def _html_is_still_challenge_page(html: str) -> bool:
         marker.lower() in lowered
         for marker in _CF_CHALLENGE_SUCCESS_MARKERS[:2]
     )
+
+
+# Phrases that only a *login failure* page carries. Matched against the head of
+# the captured document (and the title), never deep inside a body, so an article
+# that merely mentions them is not turned into a failed job.
+_LOGIN_ERROR_PAGE_MARKERS: tuple[str, ...] = (
+    "page expired",            # Laravel 419 after a token-less form submit
+    "419 page expired",
+    "csrf token mismatch",
+    "token mismatch",
+    "session has expired",
+    "invalid credentials",
+    "incorrect email or password",
+    "authentication failed",
+)
+
+
+def _login_error_page_reason(
+    html: str, text: str, title: str | None
+) -> str | None:
+    """Reason string when a captured page is a login-failure page, else None.
+
+    Only consulted for pages where a login was actually requested. A framework
+    answers a form post whose CSRF/Turnstile token never arrived with its own
+    error document — a 7 KB `419 | Page Expired` page whose visible text is 16
+    characters. Storing that publishes an empty article as a completed item and
+    hides the fact that the protected content was never read. Observed live on
+    scrapingcourse.com/login/cf-turnstile: the widget issued no token inside the
+    fresh Camoufox profile, the form was submitted anyway, and the 419 page was
+    stored as content.
+    """
+    haystacks = [title or ""]
+    haystacks.append((text or "")[:4000])
+    haystacks.append((html or "")[:4000])
+    lowered = " ".join(haystacks).lower()
+    for marker in _LOGIN_ERROR_PAGE_MARKERS:
+        if marker in lowered:
+            return marker
+    return None
+
+
+def _login_form_still_present(html: str, text: str) -> str | None:
+    """Reason string when a captured page is still the login form itself.
+
+    Only consulted for pages where a login was actually requested. A login
+    that took effect navigates away from the form, so the captured document
+    cannot still be that form with its submit button. When it is, the login
+    did not happen and storing the form would publish "Email Address /
+    Password / Login" as the page behind the login — invisible in every
+    count, and exactly what a depth-1 crawl of scrapingcourse.com did to
+    /login, /login/csrf and /login/cf-turnstile (173-char items).
+
+    Requires all three signals together so a page that merely *contains* a
+    password field (a settings screen, a signup form under an article) is not
+    failed: a form element, a password input inside it, a submit control, and
+    the page's own text mentioning a password or sign-in.
+    """
+    if not html:
+        return None
+    try:
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        return None
+    for form in soup.find_all("form"):
+        if not form.find("input", attrs={"type": "password"}):
+            continue
+        # A submit control is what turns a password field into a login form:
+        # password inputs also live on change-password and signup screens.
+        if not form.find_all(["button", "input"], attrs={"type": "submit"}):
+            continue
+        haystack = (text or "")[:4000].lower()
+        if "password" in haystack or "sign in" in haystack or "log in" in haystack:
+            return "still on login form"
+    return None
+
+
+async def _clearance_fetch(
+    page: Page, url: str, job_id: str, timeout_ms: int
+) -> str | None:
+    """Fetch *url* through the browser's cleared cookie jar.
+
+    Cloudflare's transition screen says "Verification successful. Waiting for
+    <host> to respond" while the client-side redirect that would load the real
+    page never fires (measured on scrapingcourse.com/cloudflare-challenge and
+    /login/cf-antibot: Ray IDs a4918022bede8cf6 / a4917ff05ed48cf6, page still
+    the interstitial after the worker's forced reload). The clearance cookie is
+    already in the jar at that point — it is the cookie the origin honours, not
+    the JS redirect — so issuing the request again through the same context
+    returns the real page even though the rendered page never moved.
+
+    Returns the HTML, or None when there is no clearance cookie to use or the
+    response is still an interstitial.
+    """
+    try:
+        cookies = await page.context.cookies()
+    except Exception as exc:
+        logger.debug("[%s] Could not read the cookie jar: %s", job_id, exc)
+        return None
+    if not any(
+        (cookie or {}).get("name") in ("cf_clearance", "cf_chl_cc-t")
+        for cookie in cookies or []
+    ):
+        return None
+    try:
+        response = await page.context.request.get(url, timeout=timeout_ms)
+        html = await response.text()
+    except Exception as exc:
+        logger.warning(
+            "[%s] Fetch through the clearance cookie failed: %s", job_id, exc
+        )
+        return None
+    if not html or _html_is_still_challenge_page(html):
+        return None
+    logger.info(
+        "[%s] Cloudflare clearance cookie honoured — fetched the real page "
+        "(%d chars) although the interstitial never redirected",
+        job_id, len(html),
+    )
+    return html
 
 
 async def _cf_verification_success_stuck(page: Page) -> bool:
@@ -1058,6 +1476,194 @@ async def _ensure_turnstile_token(page: Page, timeout: float = 12.0) -> bool:
     return True
 
 
+async def _visible_password_field(page: Page) -> bool:
+    """True while a visible password input is on the page.
+
+    The one site-independent signal that a login form is still what the browser
+    is looking at, i.e. that a submitted login did NOT take. Config-free logins
+    need it for the same reason the configured path does: on a depth-1 crawl of
+    scrapingcourse.com every login step "succeeded" while the page stayed the
+    form, and the form was stored as the authenticated content.
+    """
+    try:
+        fields = await page.query_selector_all("input[type='password']")
+    except Exception:
+        return False
+    for element in fields:
+        try:
+            if await element.is_visible():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+_LOGIN_USERNAME_SELECTORS: tuple[str, ...] = (
+    "input[type='email']",
+    "input[name='username']",
+    "input[name='session_key']",
+    "input[name='email']",
+    "input[name='login']",
+    "input[name='user']",
+    "input[id='username']",
+    "input[id='email']",
+    "input[type='text']",
+)
+
+_LOGIN_SUBMIT_SELECTORS: tuple[str, ...] = (
+    "button[type='submit']",
+    "input[type='submit']",
+    "button:has-text('Login')",
+    "button:has-text('Sign in')",
+    "button:has-text('Log in')",
+    "button:has-text('Continue')",
+)
+
+
+async def _fill_and_submit_login_form(
+    page: Page, credentials: dict[str, str]
+) -> bool:
+    """Fill the page's login form from *credentials* and click submit.
+
+    Returns True when a submit control was clicked. Whether the login actually
+    took is a separate question — ``_visible_password_field`` answers it — so
+    this stays a pure "did the form get submitted" step and can be reused for
+    the reload-and-retry that follows a rejected submit.
+    """
+    username_input = None
+    for selector in _LOGIN_USERNAME_SELECTORS:
+        username_input = await page.query_selector(selector)
+        if username_input:
+            break
+    if username_input:
+        await username_input.fill(credentials["username"])
+
+    password_input = await page.query_selector("input[type='password']")
+    if not password_input:
+        return False
+    await password_input.fill(credentials["password"])
+
+    submit_btn = None
+    for selector in _LOGIN_SUBMIT_SELECTORS:
+        try:
+            submit_btn = await page.query_selector(selector)
+            if submit_btn:
+                break
+        except Exception:
+            continue
+    if not submit_btn:
+        return False
+
+    # The click has to actually happen, and the navigation it starts has to be
+    # allowed to finish before the caller re-checks for the form.
+    #
+    # This used to gather the click together with a pyppeteer-style navigation
+    # wait. That method does not exist on a Playwright/Patchright page, and
+    # because the AttributeError is raised while
+    # the gather() ARGUMENTS are being built, the coroutine never ran at all: the
+    # click was never awaited, the form was never submitted, and the crawl then
+    # "verified" the login against the untouched form and failed the page.
+    # Measured on scrapingcourse.com/login with no site config:
+    #   Authentication barrier detected — auto-filling credentials …
+    #   Navigation wait timed out after login click: 'Page' object has no
+    #     attribute 'wait_for_navigation'
+    #   Login was rejected: the login form is still on the page after a retry.
+    # (every step after the click was reacting to a page that had not moved).
+    #
+    # ``wait_for_load_state`` is the Playwright equivalent AND returns
+    # immediately when the click does not navigate (an SPA login that only swaps
+    # the DOM), so it bounds the wait without requiring a navigation.
+    try:
+        await submit_btn.click()
+    except Exception as exc:
+        logger.warning("Login submit click failed: %s", exc)
+        return False
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=15_000)
+    except Exception as exc:
+        logger.warning("Navigation wait timed out after login click: %s", exc)
+    logger.info("Login credentials submitted.")
+    return True
+
+
+# How long to keep watching the page for the login form to disappear, and how
+# often to look. Both are module constants rather than literals so a test can
+# shorten them instead of sleeping for the real duration.
+_LOGIN_FORM_CLEAR_TIMEOUT_SECONDS: float = 12.0
+_LOGIN_FORM_CLEAR_POLL_SECONDS: float = 0.5
+
+
+async def _wait_for_login_form_to_clear(
+    page: Page, timeout: float | None = None
+) -> bool:
+    """Wait until no visible password field is left on *page*.
+
+    Returns True when the form is gone (the login took), False when it is still
+    there once ``timeout`` elapses.
+
+    A single immediate check after the submit is a race: the POST and the
+    server's redirect take time, and reading the pre-submit DOM called good
+    logins rejected (observed on scrapingcourse.com, where the form was still
+    the document 0.3s after a click that had landed correctly). Polling is the
+    honest form of the question "did the form go away?" — it still answers
+    False for a server that re-renders the form, just later.
+    """
+    if timeout is None:
+        timeout = _LOGIN_FORM_CLEAR_TIMEOUT_SECONDS
+    waited = 0.0
+    while True:
+        if not await _visible_password_field(page):
+            return True
+        if waited >= timeout:
+            return False
+        await asyncio.sleep(_LOGIN_FORM_CLEAR_POLL_SECONDS)
+        waited += _LOGIN_FORM_CLEAR_POLL_SECONDS
+
+
+async def _login_rejection_reason(
+    page: Page, timeout: float | None = None
+) -> str | None:
+    """Why the login just submitted did NOT take, or None when it looks landed.
+
+    Two shapes of the same rejection, and only one of them leaves a form:
+
+      * the server re-renders (or fails to navigate away from) the login form
+        -> "still on login form";
+      * the server answers the post with its own error document — Laravel's
+        `419 | Page Expired`, whose whole visible text is those 16 characters
+        and which contains NO password field.
+
+    The second shape is why this exists. Measured on scrapingcourse.com/login/csrf
+    with no site config: the click landed, the server answered 419, the form was
+    gone (it was never rendered), `handle_login` reported "Login verified — the
+    login form is gone", and the page was failed one step later when the auth
+    error page was detected. The recovery (reload the form, resubmit with a fresh
+    token) never ran, because nothing had called the submit rejected.
+    """
+    if not await _wait_for_login_form_to_clear(page, timeout):
+        return "still on login form"
+    try:
+        html = await page.content()
+    except Exception:
+        return None
+    return _login_error_page_reason(html, "", None)
+
+
+def _turnstile_gate_for(timeout: float = 12.0):
+    """Build the pre-submit gate handed to ``PortalHandler``.
+
+    The handler clicks submit the instant the form is filled. On a form behind
+    an unsolved Turnstile widget that is a guaranteed 419 PAGE EXPIRED from the
+    server, which the crawl then used to store as page content. The gate makes
+    every click step wait for the token first (a no-op on pages with no widget).
+    """
+
+    async def _gate(page: Page) -> bool:
+        return await _ensure_turnstile_token(page, timeout=timeout)
+
+    return _gate
+
+
 # Auth-shaped URL detection: login/signup pages and nothing else.
 # Word-boundary style regex so /login, /users/sign_in, wp-login.php match
 # while /author, /blog, /table-parsing do not.
@@ -1243,6 +1849,10 @@ class DeepWorker:
     def __init__(self) -> None:
         self.captcha_solver: UniversalCaptchaSolver = UniversalCaptchaSolver()
         self.camoufox_authenticated = False
+        # Outcome of a login performed inside the Camoufox fallback. Reported
+        # back to the caller so a failed login fails the page instead of
+        # publishing the error document it left behind.
+        self.camoufox_login_result: dict[str, object] | None = None
         self.camoufox_portal_data: dict[str, object] = {}
         # Rendered text of the page the Camoufox portal login landed on. That
         # page is client-rendered, so its innerText is the only place the real
@@ -1331,12 +1941,19 @@ class DeepWorker:
     async def handle_login(
         page: Page, credentials: dict[str, str] | None
     ) -> bool:
-        """Detects common login forms and auto-fills credentials if provided.
+        """Detects common login forms, fills them, submits, and VERIFIES it took.
 
         Looks for ``<input type="password">`` and, if present alongside a
         valid credentials dict, fills the username/email field and submits.
 
-        Returns True only when a form was actually found and submitted, so
+        A submit that lands is not a login: the server can refuse the POST and
+        re-render the form, which is how a crawler ends up storing a login page
+        as the content behind the login. So the form is re-checked after the
+        click, and a surviving form triggers one reload-and-retry with a fresh
+        token before this reports failure. This is the config-free path, so it
+        has to carry the same recovery the configured path has.
+
+        Returns True only when the login form is gone after submitting, so
         callers can decide whether the "login" progress stage is real.
         """
         password_input = await page.query_selector("input[type='password']")
@@ -1349,57 +1966,53 @@ class DeepWorker:
 
         logger.info("Authentication barrier detected — auto-filling credentials …")
 
-        username_selectors = [
-            "input[type='email']",
-            "input[name='username']",
-            "input[name='session_key']",
-            "input[name='email']",
-            "input[name='login']",
-            "input[name='user']",
-            "input[id='username']",
-            "input[id='email']",
-            "input[type='text']",
-        ]
-        username_input = None
-        for sel in username_selectors:
-            username_input = await page.query_selector(sel)
-            if username_input:
-                break
-
-        if username_input:
-            await username_input.fill(credentials["username"])
-
-        await password_input.fill(credentials["password"])
-
-        submit_selectors = [
-            "button[type='submit']",
-            "input[type='submit']",
-            "button:has-text('Login')",
-            "button:has-text('Sign in')",
-            "button:has-text('Log in')",
-            "button:has-text('Continue')",
-        ]
-        submit_btn = None
-        for sel in submit_selectors:
-            try:
-                submit_btn = await page.query_selector(sel)
-                if submit_btn:
-                    break
-            except Exception:
-                continue
-
-        if submit_btn:
-            try:
-                await asyncio.gather(
-                    page.wait_for_navigation(wait_until="commit", timeout=20_000),
-                    submit_btn.click(),
-                    return_exceptions=True,
-                )
-                logger.info("Login credentials submitted.")
-            except Exception as exc:
-                logger.warning("Navigation wait timed out after login click: %s", exc)
+        if not await _fill_and_submit_login_form(page, credentials):
+            return False
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=10_000)
+        except Exception:
+            pass
+        await asyncio.sleep(2.0)
+        rejection = await _login_rejection_reason(page)
+        if rejection is None:
+            logger.info("Login verified — the login form is gone.")
             return True
-        return False
+
+        # The submit was refused (stale CSRF/Turnstile token, or a session from
+        # a sibling page). Reload the form and try once more with a fresh token
+        # before giving up: this is exactly what makes a config-free login work
+        # on sites where the configured path had to do the same retry.
+        logger.warning(
+            "Login was refused (%s) — reloading the form and retrying once with "
+            "a fresh token.",
+            rejection,
+        )
+        # A fresh NAVIGATION, not a reload, and a settle pause before the refill:
+        # the CSRF cookie and the Turnstile widget are issued per page load, and
+        # the configured retry path does exactly this (page.goto + 1.5s). A
+        # reload reused the token that had just been rejected, so the retry
+        # re-submitted the same rejected form and the login was lost even though
+        # re-loading the page is what makes it work.
+        try:
+            await page.goto(page.url, wait_until="domcontentloaded", timeout=25_000)
+            await asyncio.sleep(1.5)
+        except Exception as exc:
+            logger.warning("Fresh navigation before login retry failed: %s", exc)
+        try:
+            await _turnstile_gate_for(20.0)(page)
+        except Exception:
+            pass
+        verified = await _fill_and_submit_login_form(page, credentials)
+        if verified:
+            verified = await _login_rejection_reason(page) is None
+        if verified:
+            logger.info("Login verified on retry with a fresh form.")
+        else:
+            logger.error(
+                "Login was rejected: the login form is still on the page after a "
+                "retry. The page is failed rather than stored."
+            )
+        return verified
 
     # -- Core Rendering Pipeline ---------------------------------------------
 
@@ -1552,6 +2165,17 @@ class DeepWorker:
                             logger.info("[%s] Challenge cleared after stuck-success reload", job_id)
                             await publish_job_stage(job_id=job_id, url=url, stage="challenge", state="passed", detail="Challenge cleared (stuck-success reload)")
                             break
+                        # Reload did not move it either. The clearances are in the
+                        # jar, so ask the origin directly instead of waiting on a
+                        # redirect that will not fire.
+                        _cleared_html = await _clearance_fetch(page, url, job_id, timeout_ms)
+                        if _cleared_html:
+                            content = _cleared_html
+                            await publish_job_stage(
+                                job_id=job_id, url=url, stage="challenge", state="passed",
+                                detail="Challenge cleared (clearance cookie fetch)",
+                            )
+                            break
                 else:
                     logger.info("[%s] Challenge did not auto-resolve within patience budget", job_id)
 
@@ -1589,6 +2213,17 @@ class DeepWorker:
 
         # --- Camoufox fallback: if Patchright couldn't clear Cloudflare ---
         still_challenge = await _is_cloudflare_challenge(page)
+        # A JS anti-bot gate is the same problem wearing different words: the
+        # document is a script that has to run before there is a page. Treating
+        # it as a challenge is what puts a gate shell in front of the stealth
+        # browser (and, for a .onion target, in front of the Tor-proxied one).
+        if not still_challenge and _html_is_js_gate_shell(content):
+            logger.warning(
+                "[%s] Captured document is a JS anti-bot gate shell, not a page "
+                "— treating it as a challenge",
+                job_id,
+            )
+            still_challenge = True
         # Last-chance Patchright recovery: verification may have passed right
         # at the end of the patience window with cf_clearance already in the
         # jar, but the interstitial never navigated away. One re-navigation
@@ -1680,6 +2315,127 @@ class DeepWorker:
 
         return response, content
 
+    async def _retry_login_after_auth_error(
+        self,
+        page: Page,
+        url: str,
+        job_id: str,
+        timeout_ms: int,
+        credentials: dict[str, str] | None,
+        portal_config: PortalConfig | None,
+    ) -> dict[str, object] | None:
+        """Re-run a portal login once after a 419/auth-error page.
+
+        A token/session pair that does not agree is the one login failure worth
+        retrying, because the fix is a fresh form and that is what a person does
+        when they see "Page Expired". Measured on
+        scrapingcourse.com/login/csrf: the same credentials succeed when the
+        `_token` and the session cookie come from the same cycle (200 ->
+        /dashboard, "Success Page"), while the browser flow that had read the
+        form before its cookies settled answered 419 — and what got stored was
+        the error page instead of the authenticated dashboard.
+
+        Returns the retry's portal result, or None when it could not run.
+        """
+        if not (credentials and portal_config and portal_config.login_steps):
+            return None
+        remaining = _remaining_message_budget()
+        if remaining is not None and remaining < 45.0:
+            logger.warning(
+                "[%s] Login answered with an auth error page, but only %.0fs of "
+                "page budget is left — not retrying.",
+                job_id, remaining,
+            )
+            return None
+        logger.info(
+            "[%s] Login answered with an auth error page — reloading the form and "
+            "retrying the login once with a fresh token",
+            job_id,
+        )
+        await publish_job_stage(
+            job_id=job_id, url=url, stage="login", state="active",
+            detail="Auth error page — retrying login with a fresh form",
+        )
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            await asyncio.sleep(1.5)
+            retry_result = await PortalHandler(
+                page, portal_config,
+                ensure_turnstile_token=_turnstile_gate_for(20.0),
+            ).run(credentials)
+        except Exception as exc:
+            logger.warning("[%s] Login retry could not run: %s", job_id, exc)
+            return None
+        logger.info(
+            "[%s] Login retry finished: login_successful=%s",
+            job_id, retry_result.get("login_successful"),
+        )
+        return dict(retry_result)
+
+    async def _escalate_login_to_camoufox(
+        self,
+        page: Page,
+        url: str,
+        job_id: str,
+        timeout_ms: int,
+        credentials: dict[str, str],
+        portal_config: PortalConfig | None,
+    ) -> tuple[str, str, dict[str, object]] | None:
+        """Retry a refused login inside Camoufox and return its capture.
+
+        Why this exists: the decision to hand a page to the stealth browser was
+        taken ONCE, early, from a single DOM probe (`_page_has_unsolved_turnstile`).
+        The widget is injected by JavaScript after load, so on a login page that
+        renders faster in one run than another the probe sees no widget, the
+        page stays on Chromium, and the login is submitted without a token and
+        refused. Measured on scrapingcourse.com with no site config: `/login`
+        was refused on Chromium, while the same page in an earlier run had been
+        handed to Camoufox and authenticated successfully. A refused submit is
+        the definitive signal that this browser cannot do it, so escalate then.
+
+        Returns (html, rendered_text, structured_data) when the login took
+        inside Camoufox, else None.
+        """
+        if not HAS_CAMOUFOX or not credentials:
+            return None
+        remaining = _remaining_message_budget()
+        if remaining is not None and remaining < 60.0:
+            logger.warning(
+                "[%s] Login refused by Patchright, but only %.0fs of page budget "
+                "is left — not escalating the login to Camoufox.",
+                job_id, remaining,
+            )
+            return None
+        logger.info(
+            "[%s] Login refused by Patchright — retrying the login inside Camoufox",
+            job_id,
+        )
+        await publish_job_stage(
+            job_id=job_id, url=url, stage="login", state="active",
+            detail="Login refused — retrying inside the stealth browser",
+        )
+        try:
+            _, camoufox_html = await self._try_camoufox_bypass(
+                page, url, job_id, timeout_ms, credentials, portal_config,
+                turnstile_gate=True,
+            )
+        except Exception as exc:
+            logger.warning("[%s] Camoufox login escalation failed: %s", job_id, exc)
+            return None
+        if not self.camoufox_authenticated or not camoufox_html:
+            logger.warning(
+                "[%s] Camoufox login escalation did not authenticate the page", job_id,
+            )
+            return None
+        logger.info(
+            "[%s] Login completed inside Camoufox after Patchright was refused", job_id,
+        )
+        return (
+            camoufox_html,
+            self.camoufox_portal_text or "",
+            dict(self.camoufox_portal_data or {}),
+        )
+
     async def _try_camoufox_bypass(
         self,
         patchright_page: Page,
@@ -1731,7 +2487,9 @@ class DeepWorker:
             # Log the timezone too: an implicit UTC is invisible in the logs and
             # was the whole reason these attempts used to fail. Seeing the value
             # here is what makes a regression diagnosable at a glance.
-            _launch_kwargs = _camoufox_launch_kwargs(profile, webgl_config, attempt)
+            _launch_kwargs = _camoufox_launch_kwargs(
+                profile, webgl_config, attempt, proxy=_dark_web_proxy_for(url)
+            )
             _tz_shown = "geoip" if _launch_kwargs.get("geoip") else (
                 _launch_kwargs.get("config") or {}).get("timezone", "?")
 
@@ -1759,9 +2517,9 @@ class DeepWorker:
                         job_id, _remaining, len(best_content),
                     )
                     break
-                _attempt_cap = min(75.0, _remaining - 5.0)
+                _attempt_cap = min(CAMOUFOX_ATTEMPT_CAP_SECONDS, _remaining - 5.0)
             else:
-                _attempt_cap = 75.0
+                _attempt_cap = CAMOUFOX_ATTEMPT_CAP_SECONDS
             # Hoisted so the finally block can always restore env vars,
             # even when asyncio.timeout fires before _cam_env is applied.
             _orig_environ: dict[str, str | None] = {}
@@ -1843,8 +2601,16 @@ class DeepWorker:
                         # The poll must fit inside the attempt cap with room
                         # for launch and close, or the cap fires while the
                         # browser is still waiting on the challenge.
-                        _max_poll = max(20.0, min(60.0, _attempt_cap - 15.0))
+                        # Leave real headroom for the launch: the outer cap
+                        # covers launch + poll together, and a poll sized to the
+                        # cap is what let a *cleared* challenge be thrown away
+                        # two seconds before the timer fired.
+                        _max_poll = max(25.0, min(75.0, _attempt_cap - 60.0))
                         _widget_clicked = False
+                        # Bounded: the stuck-success screen repeats every poll,
+                        # and reloading it once a second is a reload storm, not
+                        # a solution.
+                        _stuck_reloads = 0
                         while _poll_elapsed < _max_poll:
                             await asyncio.sleep(_poll_interval)
                             _poll_elapsed += _poll_interval
@@ -1866,18 +2632,25 @@ class DeepWorker:
                                         "[%s] Camoufox widget click failed: %s",
                                         job_id, click_err,
                                     )
-                            if _poll_elapsed >= 10.0 and await _cf_verification_success_stuck(cf_page):
+                            if (
+                                _poll_elapsed >= 10.0
+                                and _stuck_reloads < 2
+                                and await _cf_verification_success_stuck(cf_page)
+                            ):
+                                _stuck_reloads += 1
                                 logger.info(
                                     "[%s] Camoufox attempt %d: verification passed but "
-                                    "page stuck — forcing reload",
-                                    job_id, attempt + 1,
+                                    "page stuck — forcing reload (%d/2)",
+                                    job_id, attempt + 1, _stuck_reloads,
                                 )
+                                _reload_ok = False
                                 try:
                                     await cf_page.reload(
                                         wait_until="domcontentloaded",
                                         timeout=timeout_ms,
                                     )
                                     await asyncio.sleep(2.0)
+                                    _reload_ok = True
                                 except Exception as reload_err:
                                     logger.warning(
                                         "[%s] Camoufox stuck-state reload failed: %s",
@@ -1886,6 +2659,23 @@ class DeepWorker:
                                 if not await _is_cloudflare_challenge(cf_page):
                                     cf_cleared = True
                                     break
+                                # That screen means Cloudflare has ALREADY
+                                # accepted this browser — the attempt is as
+                                # close as it will get, so extend the poll for
+                                # the redirect instead of ending it on a page
+                                # we were let through. Only when the reload
+                                # landed: a reload that failed (Firefox answers
+                                # NS_BINDING_ABORTED when the interstitial's own
+                                # navigation is still in flight) means no
+                                # redirect is coming, and extending then just
+                                # walks the poll into the attempt cap. Kept 20s
+                                # clear of the cap so a cleared challenge is
+                                # never cancelled by the timer.
+                                if _reload_ok:
+                                    _max_poll = min(
+                                        max(_max_poll, _poll_elapsed + 15.0),
+                                        max(25.0, _attempt_cap - 20.0),
+                                    )
 
                         if not cf_cleared:
                             # Second chance: verification may have completed right
@@ -1937,9 +2727,16 @@ class DeepWorker:
                             # token first. It arrives on its own in Camoufox
                             # (7.1s measured on scrapingcourse.com).
                             await _ensure_turnstile_token(cf_page, timeout=20.0)
+                            # The handler gets the same gate for every click step:
+                            # a submit fired before the widget holds a token is
+                            # refused server-side (419), which is a certain
+                            # failure dressed up as a login attempt.
+                            _turnstile_gate = _turnstile_gate_for(20.0)
                             portal_result = await PortalHandler(
-                                cf_page, portal_config
+                                cf_page, portal_config,
+                                ensure_turnstile_token=_turnstile_gate,
                             ).run(credentials)
+                            self.camoufox_login_result = dict(portal_result)
                             if portal_result.get("login_successful"):
                                 self.camoufox_authenticated = True
                                 self.camoufox_portal_data = dict(
@@ -1957,19 +2754,83 @@ class DeepWorker:
                                     "[%s] Camoufox portal login did not succeed",
                                     job_id,
                                 )
-                        elif turnstile_gate and credentials:
-                            # No portal config, but the form on this page is
-                            # Turnstile-gated. Run the generic login here rather
-                            # than on the Chromium page, which cannot hold a
-                            # token to submit it with.
-                            await _ensure_turnstile_token(cf_page, timeout=20.0)
-                            if await self.handle_login(cf_page, credentials):
-                                self.camoufox_authenticated = True
-                                logger.info(
-                                    "[%s] Camoufox generic login submitted on a "
-                                    "Turnstile-gated page",
-                                    job_id,
-                                )
+                                # Same recoverable case as on the Chromium path:
+                                # a 419 means the token/session pair disagreed, so
+                                # reload the form inside this same browser and try
+                                # once more before declaring the login lost.
+                                try:
+                                    _cf_login_html = await cf_page.content()
+                                except Exception:
+                                    _cf_login_html = ""
+                                if _login_error_page_reason(_cf_login_html, "", None) or (
+                                    portal_result.get("login_error") == "still on login form"
+                                ):
+                                    _cf_retry = await self._retry_login_after_auth_error(
+                                        cf_page, url, job_id, timeout_ms,
+                                        credentials, portal_config,
+                                    )
+                                    if _cf_retry is not None:
+                                        self.camoufox_login_result = dict(_cf_retry)
+                                        if _cf_retry.get("login_successful"):
+                                            self.camoufox_authenticated = True
+                                            self.camoufox_portal_data = dict(
+                                                _cf_retry.get("extracted_data", {})
+                                            )
+                                            self.camoufox_portal_text = (
+                                                _cf_retry.get("rendered_text") or ""
+                                            )
+                                            logger.info(
+                                                "[%s] Camoufox portal login succeeded on "
+                                                "retry with a fresh form",
+                                                job_id,
+                                            )
+                        elif credentials:
+                            # Two ways to arrive here with a login form and no
+                            # portal config: the form is Turnstile-gated (this
+                            # browser is the only one that can hold the token the
+                            # submit needs), or Cloudflare's interstitial sits in
+                            # FRONT of the login and only this browser can clear
+                            # it — scrapingcourse.com/login/cf-antibot is exactly
+                            # that, and a depth-1 crawl of the site failed it
+                            # while the cleared page was one submit away.
+                            #
+                            # The second case used to be skipped outright: the
+                            # caller reads `is_still_challenge` from the Chromium
+                            # page, which stays parked on the interstitial even
+                            # after Camoufox has cleared it, so the auth gate was
+                            # evaluated as "still a challenge" and no login was
+                            # ever attempted. Deciding it here, on the page the
+                            # browser actually cleared, is what closes that gap.
+                            try:
+                                _cf_has_form = await _visible_password_field(cf_page)
+                            except Exception:
+                                _cf_has_form = False
+                            if (
+                                turnstile_gate
+                                or _cf_has_form
+                                or _is_login_like_url(url)
+                            ):
+                                await _ensure_turnstile_token(cf_page, timeout=20.0)
+                                self.camoufox_login_result = {
+                                    "attempted": True,
+                                    "login_successful": bool(
+                                        await self.handle_login(cf_page, credentials)
+                                    ),
+                                }
+                                if self.camoufox_login_result["login_successful"]:
+                                    self.camoufox_authenticated = True
+                                    try:
+                                        self.camoufox_portal_text = await cf_page.evaluate(
+                                            "() => document.body ? "
+                                            "document.body.innerText : ''"
+                                        ) or ""
+                                    except Exception:
+                                        self.camoufox_portal_text = ""
+                                    logger.info(
+                                        "[%s] Camoufox generic login submitted after "
+                                        "this browser cleared the challenge",
+                                        job_id,
+                                    )
 
                         # Wait for content to settle
                         try:
@@ -1980,6 +2841,22 @@ class DeepWorker:
                             pass
                         await asyncio.sleep(2.0)
 
+                        # A capture taken while the document is still parsing has
+                        # a <head> and NO BODY at all, and content() serializes
+                        # whatever the DOM holds at that instant. Measured on
+                        # scrapingcourse.com/login/cf-antibot: the stored "page"
+                        # was 859 bytes — the head of the real login page with its
+                        # title and scripts, an empty body, 62 characters of text
+                        # — for a challenge that had been cleared and a page that
+                        # had rendered. Waiting for the body is what makes the
+                        # capture a page instead of a parse in progress.
+                        try:
+                            await cf_page.wait_for_selector("body", timeout=10_000)
+                        except Exception as body_err:
+                            logger.debug(
+                                "[%s] Camoufox page has no body after 10s: %s",
+                                job_id, body_err,
+                            )
                         camoufox_content = await cf_page.content()
                         camoufox_cookies = await cf_page.context.cookies()
 
@@ -2139,6 +3016,10 @@ class DeepWorker:
         # signup was requested but failed, the caller fails the job instead of
         # storing the (useless) form page as a parsed item.
         _last_signup_result: dict[str, object] | None = None
+        # Set by whichever login path ran (portal handler here or inside
+        # Camoufox, generic login otherwise). Its failure is what lets the
+        # caller refuse to store an auth-error page as content.
+        _last_login_result: dict[str, object] | None = self.camoufox_login_result
 
         page: Page = await context.new_page()
 
@@ -2408,15 +3289,28 @@ class DeepWorker:
             # a crawl with credentials enabled must not attempt (or announce)
             # a login on every URL it visits.
             _signup_ran = _last_signup_result is not None
-            if (
+            _attempt_login = bool(
                 not self.camoufox_authenticated
                 and not is_still_challenge
                 and credentials
                 and not _signup_ran
                 and _auth_page
-            ):
-                await self._log_page_state(page, job_id, "pre_login")
+            )
+            if not _attempt_login:
+                # Name the reason a login page is skipped. Without this a crawl
+                # with credentials on a login page simply stores the form and
+                # the reason is invisible: measured on a depth-1 crawl of
+                # scrapingcourse.com, /login and /login/csrf were failed with
+                # "still on login form" and no login was ever attempted, while
+                # the log contained no explanation at all.
+                logger.info(
+                    "[%s] Auth gate skipped for %s: camoufox_authenticated=%s "
+                    "still_challenge=%s credentials=%s signup_ran=%s auth_page=%s",
+                    job_id, url, self.camoufox_authenticated, is_still_challenge,
+                    bool(credentials), _signup_ran, _auth_page,
+                )
 
+            if _attempt_login:
                 # A Turnstile-gated form is not a challenge interstitial —
                 # nothing else solves it on this path, and submitting without
                 # a token is rejected server-side. Skipped once the gate has
@@ -2436,7 +3330,10 @@ class DeepWorker:
                         "[%s] Using portal handler for '%s' …",
                         job_id, portal_config.name,
                     )
-                    handler = PortalHandler(page, portal_config)
+                    handler = PortalHandler(
+                        page, portal_config,
+                        ensure_turnstile_token=_turnstile_gate_for(),
+                    )
                     remaining = _remaining_message_budget()
                     portal_timeout = PORTAL_HANDLER_TIMEOUT_SECONDS
                     if remaining is not None:
@@ -2450,6 +3347,7 @@ class DeepWorker:
                             f"Portal handler exceeded {portal_timeout:.0f}s"
                         ) from portal_timeout_error
                     portal_structured_data = portal_result.get("extracted_data", {})  # type: ignore[assignment]
+                    _last_login_result = dict(portal_result)
                     # Update content from post-login page
                     content = portal_result.get("html", content) or content
                     rendered_text_from_portal = portal_result.get("rendered_text", "")
@@ -2463,6 +3361,60 @@ class DeepWorker:
                         len(portal_structured_data),
                         portal_result.get("pages_visited"),
                     )
+                    # A 419 (token/session mismatch) is recoverable: reload the
+                    # form and try the same credentials once more. Anything
+                    # else — wrong password, locked account — is left alone.
+                    if not portal_result.get("login_successful"):
+                        try:
+                            _post_login_html = await page.content()
+                        except Exception:
+                            _post_login_html = ""
+                        # Two shapes of the same recoverable failure: the server
+                        # answered with its own 419 error document, or it simply
+                        # re-rendered the form because the token/session pair
+                        # disagreed. Both are fixed by reloading the form and
+                        # submitting once more with a fresh token, and both were
+                        # seen live on scrapingcourse.com (the /login/csrf form
+                        # answers 419, the plain /login form silently re-renders).
+                        if _login_error_page_reason(_post_login_html, "", None) or (
+                            portal_result.get("login_error") == "still on login form"
+                        ):
+                            _retry_result = await self._retry_login_after_auth_error(
+                                page, url, job_id, timeout_ms,
+                                credentials, portal_config,
+                            )
+                            if _retry_result is not None:
+                                portal_result = _retry_result
+                                _last_login_result = dict(portal_result)
+                                portal_structured_data = portal_result.get(
+                                    "extracted_data", {}
+                                ) or portal_structured_data  # type: ignore[assignment]
+                                _retry_html = portal_result.get("html") or ""
+                                if _retry_html:
+                                    content = _retry_html
+                                _retry_text = portal_result.get("rendered_text") or ""
+                                if len(_retry_text) > len(rendered_text):
+                                    rendered_text = _retry_text
+                    if not portal_result.get("login_successful") and _has_auth_form:
+                        # The Chromium login was refused twice (fresh form and
+                        # all) — the same Turnstile gate Patchright cannot hold a
+                        # token for. Escalate to Camoufox rather than storing the
+                        # page as failed.
+                        _cf_login = await self._escalate_login_to_camoufox(
+                            page, url, job_id, timeout_ms, credentials, portal_config,
+                        )
+                        if _cf_login is not None:
+                            content, _cf_login_text, _cf_login_data = _cf_login
+                            if _cf_login_text and len(_cf_login_text) > len(rendered_text):
+                                rendered_text = _cf_login_text
+                            if _cf_login_data:
+                                portal_structured_data = _cf_login_data
+                            portal_result["login_successful"] = True
+                            _last_login_result = dict(portal_result)
+                            status_code = 200
+                            used_camoufox_content = not _html_is_still_challenge_page(
+                                content
+                            )
                     log_phase("portal_handler_completed")
                     await publish_job_stage(
                         job_id=job_id, url=url,
@@ -2477,6 +3429,39 @@ class DeepWorker:
                     # form that could not be filled) never claim "Login form
                     # submitted" in site progress.
                     submitted = await self.handle_login(page, credentials)
+                    _last_login_result = {
+                        "attempted": True,
+                        "login_successful": bool(submitted),
+                    }
+                    if not submitted and _has_auth_form:
+                        # Patchright filled and submitted the form and the server
+                        # refused it: on this site that is a Turnstile-gated form
+                        # this browser cannot hold a token for. Retry the login
+                        # inside Camoufox instead of declaring the page failed.
+                        _cf_login = await self._escalate_login_to_camoufox(
+                            page, url, job_id, timeout_ms, credentials, portal_config,
+                        )
+                        if _cf_login is not None:
+                            content, _cf_login_text, _cf_login_data = _cf_login
+                            if _cf_login_text and len(_cf_login_text) > len(rendered_text):
+                                rendered_text = _cf_login_text
+                            if _cf_login_data:
+                                portal_structured_data = _cf_login_data
+                            submitted = True
+                            status_code = 200
+                            used_camoufox_content = not _html_is_still_challenge_page(
+                                content
+                            )
+                            _last_login_result = {
+                                "attempted": True,
+                                "login_successful": True,
+                            }
+                            logger.info(
+                                "[%s] Login completed inside Camoufox after "
+                                "Patchright was refused — using the authenticated "
+                                "capture",
+                                job_id,
+                            )
                     if submitted:
                         await publish_job_stage(job_id=job_id, url=url, stage="login", state="passed", detail="Login form submitted")
                         # Wait for post-login JS rendering (SPA product pages)
@@ -2729,6 +3714,7 @@ class DeepWorker:
                 "navigation_error": navigation_error,
                 "portal_structured_data": portal_structured_data,
                 "signup_result": _last_signup_result,
+                "login_result": _last_login_result,
                 "structured_tables": interaction_tables,
                 "frames_scraped": interaction_frames,
                 "pagination": interaction_pagination,
@@ -3444,6 +4430,43 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
     except Exception:
         pass
 
+    # A requested login that ended on an authentication error page means the
+    # content the job was pointed at was never reached. Failing the page is
+    # strictly better than storing the error document: `419 | Page Expired`
+    # carries ~16 characters of visible text, so it would be published as a
+    # completed item with an empty article and the failure would be invisible.
+    # The same rule the signup path above already follows.
+    _login_outcome = result_data.get("login_result")
+    _login_requested = bool(request.job_params.get("credentials")) or (
+        isinstance(_login_outcome, dict) and bool(_login_outcome.get("attempted"))
+    )
+    if _login_requested:
+        _login_error = _login_error_page_reason(html, extracted_text, title) or (
+            _login_form_still_present(html, extracted_text)
+        )
+        if _login_error:
+            logger.error(
+                "[%s] Requested login failed — captured page is an auth error page "
+                "(%s); failing the page instead of storing it as content.",
+                request.job_id, _login_error,
+            )
+            await pg_client.record_crawl_log(
+                job_id=request.job_id,
+                item_id=item_id,
+                url=request.url,
+                worker_type=WORKER_TYPE,
+                event_type="browser_render",
+                status="failed",
+                retry_count=request.retry_count,
+                details=f"Login failed: {_login_error} (auth error page, not content)",
+            )
+            await publish_job_stage(
+                job_id=request.job_id, stage="site_finished", state="failed",
+                url=request.url, item_id=item_id,
+                detail="Login failed — auth error page, not stored",
+            )
+            return
+
     # A captured challenge interstitial is NOT article content. Persisting it
     # would store "Just a moment..." as a parsed item, so fail the job instead.
     #
@@ -3462,6 +4485,17 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
     # structural signal: requiring an English challenge title let a localized
     # interstitial through and published it as a completed item.
     _structural_challenge = _html_is_challenge_interstitial(html)
+    # Same family, different words. The gate shell is not a Cloudflare
+    # interstitial, so it has no CF marker and no interstitial title of its own
+    # (its title is the gate's name, e.g. "Verify Humanity") — which is exactly
+    # how it slipped past every existing check and got stored.
+    _gate_shell = _html_is_js_gate_shell(html)
+    if _gate_shell:
+        logger.error(
+            "[%s] Captured document is a JS anti-bot gate shell (title %r) — this "
+            "is a script that must run before there is a page, not content.",
+            request.job_id, title,
+        )
 
     # NOTE: no length cap on the text check. Challenge pages include long help
     # text ("Why is this verification taking longer?", ...) that pushes them well
@@ -3524,12 +4558,17 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
             request.job_id, title,
         )
 
-    if _interstitial:
+    if _interstitial or _gate_shell:
+        _failure_detail = (
+            "Anti-bot gate not cleared: page content is the JS challenge shell"
+            if _gate_shell and not _interstitial
+            else "Cloudflare challenge not solved: page content is the challenge interstitial"
+        )
         logger.error(
-            "[%s] Captured page is still a Cloudflare challenge interstitial after "
-            "all solver attempts (Patchright + Camoufox) — failing job instead of "
-            "storing challenge content.",
-            request.job_id,
+            "[%s] Captured page is still a challenge after all solver attempts "
+            "(Patchright + Camoufox) — failing job instead of storing challenge "
+            "content (%s).",
+            request.job_id, _failure_detail,
         )
         await pg_client.record_crawl_log(
             job_id=request.job_id,
@@ -3539,12 +4578,12 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
             event_type="browser_render",
             status="failed",
             retry_count=request.retry_count,
-            details="Cloudflare challenge not solved: page content is the challenge interstitial",
+            details=_failure_detail,
         )
         await publish_job_stage(
             job_id=request.job_id, stage="site_finished", state="failed",
             url=request.url, item_id=item_id,
-            detail="Cloudflare challenge not solved",
+            detail="Challenge not solved — not stored",
         )
         return
 
@@ -3777,6 +4816,34 @@ async def process_request(producer: AIOKafkaProducer, message_value: bytes) -> N
     )
 
 
+async def _run_until_budget_exhausted(coro, budget: _PageBudget) -> None:
+    """Await *coro* and cancel it when *budget* runs out.
+
+    ``asyncio.wait_for`` takes one fixed timeout, so a page that spent time
+    queued for the shared Camoufox browser still died at the original deadline
+    even though ``_acquire_camoufox_slot`` credited that wait back. This waiter
+    re-reads the budget instead, so credited time really does extend the page.
+    """
+    task = asyncio.ensure_future(coro)
+    try:
+        while True:
+            left = budget.remaining()
+            if left <= 0:
+                raise TimeoutError
+            done, _ = await asyncio.wait({task}, timeout=min(left, 1.0))
+            if task in done:
+                task.result()
+                return
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        raise
+
+
 async def process_message_safely(producer: AIOKafkaProducer, message_value: bytes) -> None:
     """Enforces concurrency limits + a hard wall-clock budget per message.
 
@@ -3807,18 +4874,16 @@ async def process_message_safely(producer: AIOKafkaProducer, message_value: byte
         # Publish this message's page-budget deadline so optional work (such as
         # a Camoufox browser repair) can tell how much time the job has left
         # instead of silently spending the whole budget on itself.
-        deadline_token = _message_deadline.set(
-            time.monotonic() + settings.DEEP_MESSAGE_BUDGET_SECONDS
-        )
+        budget = _PageBudget(settings.DEEP_MESSAGE_BUDGET_SECONDS)
+        deadline_token = _message_deadline.set(budget)
         # Tag the async context with the job id so third-party/browser log lines
         # without an explicit [JOBxxx] marker still stream to that job's console
         # (mirrors surface/dark, which set the tag for the whole request).
         _ctx_job_id, _ = extract_job_context(message_value)
         job_tag_token = set_current_job_id(_ctx_job_id) if _ctx_job_id else None
         try:
-            await asyncio.wait_for(
-                process_request(producer, message_value),
-                timeout=settings.DEEP_MESSAGE_BUDGET_SECONDS,
+            await _run_until_budget_exhausted(
+                process_request(producer, message_value), budget
             )
         except asyncio.CancelledError:
             cancelled = True
@@ -4073,6 +5138,21 @@ async def main() -> None:
                 "Patchright cannot clear will fail. Rebuild the deep-worker image "
                 "so the browser is baked in."
             )
+        # Geoip pre-flight, done once here rather than inside a job's solve path.
+        # It is what tells `auto` mode whether a profile's hardcoded clock
+        # contradicts the egress IP: an egress in one zone presenting a window
+        # in another is exactly the fingerprint Cloudflare never lets through,
+        # and paying one lookup at startup is what lets that decision be made
+        # without spending a challenge attempt on it.
+        try:
+            if await asyncio.to_thread(camoufox_geoip_usable):
+                logger.info(
+                    "Camoufox egress timezone: %s — profiles that contradict it "
+                    "will use geoip instead of their own clock.",
+                    camoufox_geoip_timezone() or "unknown",
+                )
+        except Exception as exc:
+            logger.warning("Camoufox geoip pre-flight failed (non-fatal): %s", exc)
     else:
         logger.warning("Camoufox package not importable — stealth fallback disabled.")
 

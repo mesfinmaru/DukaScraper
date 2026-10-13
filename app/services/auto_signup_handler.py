@@ -288,6 +288,20 @@ class AutoSignupHandler:
                     page, email, domain
                 )
                 result["verified"] = verified
+                if not verified:
+                    # Never leave the caller believing a verification happened.
+                    # The form submitted, so the signup itself succeeded, but the
+                    # account is not verified and the message has to say so: the
+                    # previous wording ("verification email sent") was published
+                    # as a PASSED signup stage while the inbox could not be read
+                    # at all (live: Gmail OAuth answered invalid_grant for the
+                    # seed inbox and IMAP_USERNAME/PASSWORD were empty, so every
+                    # "verified" signup in that state was a silent no-op).
+                    result["message"] = (
+                        "Signup submitted, but the verification email could not be "
+                        "read — no working inbox (Gmail OAuth rejected or IMAP not "
+                        "configured). The account is NOT verified."
+                    )
             elif signup_result.get("needs_verification"):
                 result["needs_verification"] = True
                 logger.info(
@@ -1978,7 +1992,13 @@ class AutoSignupHandler:
                 )
 
         if not verification.get("found"):
-            logger.warning("[%s] No verification email received", domain)
+            logger.error(
+                "[%s] No verification email could be read for %s. Verification "
+                "needs a reachable inbox: a Gmail OAuth refresh token that is "
+                "still valid, or IMAP_USERNAME/IMAP_PASSWORD. Until one of them "
+                "is configured, an email-verified signup cannot complete.",
+                domain, email,
+            )
             return False
 
         # Navigate to verification link

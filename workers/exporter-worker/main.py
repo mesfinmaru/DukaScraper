@@ -365,7 +365,10 @@ class BatchExportManager:
             logger.error(f"Batch export failure for {export_type} export: {e}", exc_info=True)
             if export_id:
                 try:
-                    await pg_client.update_export_status(export_id, "failed")
+                    # The cause travels with the status so the system incident
+                    # groups by fault rather than by export: without it every
+                    # failed export opened its own "Export failed" card.
+                    await pg_client.update_export_status(export_id, "failed", reason=str(e))
                 except Exception:
                     logger.exception("Failed to mark export as failed")
 

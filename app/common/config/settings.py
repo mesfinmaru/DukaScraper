@@ -145,7 +145,26 @@ class Settings(BaseSettings):
     # dead browser sockets, endless Cloudflare retries) must not stall the
     # whole job — the message task is cancelled at this deadline and the site
     # is closed out as failed.
-    DEEP_MESSAGE_BUDGET_SECONDS: float = 240.0
+    #
+    # Sized for the stealth fallback, which is the most expensive thing a page
+    # can do: the Chromium solver pass plus its auto-resolve patience, then up
+    # to 3 attempts at CAMOUFOX_ATTEMPT_CAP_SECONDS (120s) each. At 240s a
+    # challenge page could fit only two attempts, so a page whose first two
+    # attempts lost their clearance was abandoned with "page budget exceeded"
+    # while the third attempt was never reached. Time spent queued for the
+    # shared stealth browser is credited back (see _PageBudget in the deep
+    # worker), so this is a ceiling for a page doing its own work.
+    #
+    # Measured 2026-10-12, depth-1 crawl of scrapingcourse.com with four
+    # challenge pages in flight and one Camoufox fallback at a time: a page's
+    # own work was ~150s of Chromium (25s solver + ~140s auto-resolve patience)
+    # plus up to 3 x 120s of fallback attempts, so 480s expired on all four at
+    # 00:13:27 while each was still mid-attempt-plan — "Deep worker page budget
+    # exceeded (480s) — site abandoned" — although the same browser was
+    # clearing the same challenges in ~30s whenever it got the slot. 900s
+    # covers the full plan (~510s) with margin for a contended box, and is
+    # still under JOB_STALE_JOB_SECONDS.
+    DEEP_MESSAGE_BUDGET_SECONDS: float = 900.0
     # How many Camoufox stealth fallbacks may run at the same time.
     # Each fallback is a SECOND headful browser launched on top of the job's
     # already-running Chromium context, and that pairing is what exhausts
@@ -153,8 +172,18 @@ class Settings(BaseSettings):
     # OSError "Cannot allocate memory", and portal logins died on Playwright's
     # 30s actionability wait while the machine swapped. Queueing fallbacks
     # behind a small semaphore keeps many users' crawls from degrading each
-    # other. Raise it only if the container memory limit grows with it.
-    DEEP_MAX_CONCURRENT_CAMOUFOX: int = 2
+    # other. Raise it only when the box has the memory AND the CPU to match.
+    #
+    # Measured at 2 on a 9.5 GB container (2026-10-11, depth-1 crawl of
+    # scrapingcourse.com with three challenge pages in flight): two headful
+    # Firefox instances plus the job's Chromium did not exhaust memory, but
+    # they starved the event loop — for five minutes the worker logged nothing,
+    # took 30-60s to answer a metrics scrape, and lost its Kafka coordinator
+    # ("Heartbeat session expired", RequestTimedOutError), while the pages that
+    # were waiting on the browser ran out their wall-clock budget. One fallback
+    # at a time keeps the loop responsive; waiting pages are not charged for
+    # the wait (see _PageBudget), so serialising costs queue time, not budget.
+    DEEP_MAX_CONCURRENT_CAMOUFOX: int = 1
 
     # ==================================================================
     # Job watchdog — fails jobs stuck in running/pending forever

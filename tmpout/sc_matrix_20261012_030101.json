@@ -1,0 +1,68 @@
+{
+  "generated_at": "2026-10-12T03:00:59",
+  "elapsed_s": 134.5,
+  "cases": [
+    {
+      "name": "cloudflare-challenge",
+      "url": "https://www.scrapingcourse.com/cloudflare-challenge",
+      "note": "CF managed challenge (403)",
+      "job_id": "JOB1791763125095",
+      "job_status": "completed",
+      "crawl_log": [
+        "completed|browser_render|deep|1"
+      ],
+      "items": [
+        "ITEM1791763125092|deep|120|Cloudflare Challenge - ScrapingCourse.com|www.scrapingcourse.com/JOB1791763125095/ITEM1791763125092.html|"
+      ],
+      "worker_type": "deep",
+      "character_count": "120",
+      "verdict": "PASS",
+      "reasons": [],
+      "page_title": "Cloudflare Challenge - ScrapingCourse.com",
+      "stored_bytes": 4282,
+      "text_head": "Cloudflare Challenge - ScrapingCourse.com Scraping Course Cloudflare Challenge You bypassed the Cloudflare challenge! :D"
+    },
+    {
+      "name": "antibot-challenge",
+      "url": "https://www.scrapingcourse.com/antibot-challenge",
+      "note": "CF managed challenge (403)",
+      "job_id": "JOB1791763125118",
+      "job_status": "completed",
+      "crawl_log": [
+        "completed|browser_render|deep|1"
+      ],
+      "items": [
+        "ITEM1791763125114|deep|111|Antibot Challenge - ScrapingCourse.com|www.scrapingcourse.com/JOB1791763125118/ITEM1791763125114.html|"
+      ],
+      "worker_type": "deep",
+      "character_count": "111",
+      "verdict": "PASS",
+      "reasons": [],
+      "page_title": "Antibot Challenge - ScrapingCourse.com",
+      "stored_bytes": 4270,
+      "text_head": "Antibot Challenge - ScrapingCourse.com Scraping Course Antibot Challenge You bypassed the Antibot challenge! :D"
+    },
+    {
+      "name": "login-cf-antibot",
+      "url": "https://www.scrapingcourse.com/login/cf-antibot",
+      "note": "CF managed challenge (403)",
+      "job_id": "JOB1791763125150",
+      "job_status": "completed",
+      "crawl_log": [
+        "completed|browser_render|deep|1"
+      ],
+      "items": [
+        "ITEM1791763125146|deep|262|Cloudflare Challenge to Learn Web Scraping -ScrapingCourse.com|www.scrapingcourse.com/JOB1791763125150/ITEM1791763125146.html|"
+      ],
+      "worker_type": "deep",
+      "character_count": "262",
+      "verdict": "FAIL",
+      "reasons": [
+        "still_login_form"
+      ],
+      "page_title": "Cloudflare Challenge to Learn Web Scraping -ScrapingCourse.com",
+      "stored_bytes": 7565,
+      "text_head": "Cloudflare Challenge to Learn Web Scraping -ScrapingCourse.com Scraping Course Cloudflare Challenge to Learn Web Scraping Challenge Login to see products Login with CSRF Demo Credentials: Email: admin@example.com | Password: password Email Address Password Login"
+    }
+  ]
+}

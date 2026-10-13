@@ -19,6 +19,16 @@ class LanguageFilterResult:
     rejection_reason: str | None = None
 
 
+#: Values the pipeline uses to mean "the caller did not ask for a language".
+#: They are not requests the content can fail. "unknown" is passed by workers
+#: that derive the request from an unset job field; treating it as a concrete
+#: request rejected every page as `unsupported_language` — measured on a depth-1
+#: crawl of scrapingcourse.com (homepage and /javascript-rendering dropped) and
+#: on a dark-web target whose only fetched page was dropped with
+#: `requested=unknown, detected=en, reason=unsupported_language`.
+_NO_LANGUAGE_REQUEST: frozenset[str] = frozenset({"", "all", "any", "auto", "unknown"})
+
+
 def filter_language(text: str, requested_language: str) -> LanguageFilterResult:
     """Return whether text satisfies an exact language request.
 
@@ -30,7 +40,7 @@ def filter_language(text: str, requested_language: str) -> LanguageFilterResult:
     source = text or ""
     detected = detect_language_from_text(source, "unknown")
 
-    if requested == "all":
+    if requested in _NO_LANGUAGE_REQUEST:
         return LanguageFilterResult(detected, True)
 
     supported_languages = ETHIOPIC_LANGUAGES | {"en"}
@@ -41,9 +51,8 @@ def filter_language(text: str, requested_language: str) -> LanguageFilterResult:
             "unsupported_language",
         )
 
-    # The detector is language-statistical and can choose one dominant script
-    # for mixed-language text. A concrete request must not accept that partial
-    # result, because mixed content would otherwise leak into the result page.
+    # Navigation, dates, and names can add a few Latin letters to an otherwise
+    # Amharic page. Reject genuinely mixed pages, but allow a clear script majority.
     ethiopic_letters = sum(
         1 for character in source if 0x1200 <= ord(character) <= 0x139F
     )
@@ -51,11 +60,12 @@ def filter_language(text: str, requested_language: str) -> LanguageFilterResult:
         1 for character in source if character.isascii() and character.isalpha()
     )
     if ethiopic_letters and latin_letters:
-        return LanguageFilterResult(
-            "unknown",
-            False,
-            "language_mismatch",
+        requested_script_letters = (
+            ethiopic_letters if requested == "am" else latin_letters
         )
+        script_ratio = requested_script_letters / (ethiopic_letters + latin_letters)
+        if script_ratio < 0.80:
+            return LanguageFilterResult("unknown", False, "language_mismatch")
 
     if detected != requested:
         return LanguageFilterResult(

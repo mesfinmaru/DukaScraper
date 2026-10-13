@@ -1,0 +1,22 @@
+{
+  "generated_at": "2026-10-12T01:44:22",
+  "elapsed_s": 20.8,
+  "cases": [
+    {
+      "name": "login-plain",
+      "url": "https://www.scrapingcourse.com/login",
+      "note": "plain login -> dashboard",
+      "job_id": "JOB1791758642323",
+      "job_status": "failed",
+      "crawl_log": [
+        "failed|browser_render|deep|1",
+        "failed|all_sites_failed|worker|1"
+      ],
+      "items": [],
+      "verdict": "FAIL",
+      "reasons": [
+        "no_item_stored"
+      ]
+    }
+  ]
+}

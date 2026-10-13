@@ -30,6 +30,33 @@ def test_amharic_request_rejects_english_content():
     assert result.rejection_reason == "language_mismatch"
 
 
+def test_amharic_request_accepts_common_ethiopic_characters():
+    text = "ቐረበ ጸሐፊ በኢትዮጵያ ስለ ቋንቋ ጽሑፍ ጻፈ። " * 8
+
+    result = filter_language(text, "am")
+
+    assert result.detected_language == "am"
+    assert result.matches is True
+
+
+def test_amharic_request_allows_sparse_latin_names():
+    text = "ይህ የአማርኛ ጽሑፍ ነው። " * 20 + "BBC News"
+
+    result = filter_language(text, "am")
+
+    assert result.detected_language == "am"
+    assert result.matches is True
+
+
+def test_amharic_request_rejects_english_dominant_mixed_text():
+    text = "This English article has a brief quote አማርኛ and continues in English. " * 5
+
+    result = filter_language(text, "am")
+
+    assert result.matches is False
+    assert result.rejection_reason == "language_mismatch"
+
+
 def test_all_language_keeps_existing_permissive_behavior():
     result = filter_language("This is an English page. አማርኛ ማርች የልሶ", "all")
 

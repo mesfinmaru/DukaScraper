@@ -1,5 +1,24 @@
 @import "tailwindcss";
 
+.storage-docx-preview .docx-wrapper {
+  box-sizing: border-box !important;
+  width: 100%;
+  min-width: 0;
+  padding: 8px !important;
+  align-items: stretch !important;
+}
+
+.storage-docx-preview .docx-wrapper > section.docx {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
+.storage-docx-preview .docx table,
+.storage-docx-preview .docx img {
+  max-width: 100%;
+}
+
 @theme {
   --font-sans: ui-monospace, "Cascadia Code", "JetBrains Mono", "Ubuntu Mono",
     Consolas, "Noto Sans Ethiopic", ui-sans-serif, monospace;

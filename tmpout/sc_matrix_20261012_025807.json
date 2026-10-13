@@ -1,0 +1,72 @@
+{
+  "generated_at": "2026-10-12T02:58:05",
+  "elapsed_s": 73.7,
+  "cases": [
+    {
+      "name": "login-cf-turnstile",
+      "url": "https://www.scrapingcourse.com/login/cf-turnstile",
+      "note": "Turnstile-gated login -> dashboard",
+      "job_id": "JOB1791763011599",
+      "job_status": "completed",
+      "crawl_log": [
+        "completed|browser_render|deep|1"
+      ],
+      "items": [
+        "ITEM1791763011596|deep|440|Success Page - ScrapingCourse.com|www.scrapingcourse.com/JOB1791763011599/ITEM1791763011596.html|"
+      ],
+      "worker_type": "deep",
+      "character_count": "440",
+      "verdict": "FAIL",
+      "reasons": [
+        "no_authenticated_content"
+      ],
+      "page_title": "Success Page - ScrapingCourse.com",
+      "stored_bytes": 13198,
+      "text_head": "Success Page - ScrapingCourse.com Scraping Course Welcome, Scraper! Logout Login Challenge Challenge Authentication Protected Data Chaz Kangeroo Hoodie $52 Teton Pullover Hoodie $70 Bruno Compete Hoodie $63 Frankie Sweatshirt $60 Hollister Backyard Sweatshirt $52 Stark Fundamental Hoodie $42 Hero Hoodie $54 Oslo Trek Hoodie $42 Abominable Hoodie $69 Mach Street Sweatshirt $62 Grayson Crewneck Swea"
+    },
+    {
+      "name": "login-plain",
+      "url": "https://www.scrapingcourse.com/login",
+      "note": "plain login -> dashboard",
+      "job_id": "JOB1791763011644",
+      "job_status": "completed",
+      "crawl_log": [
+        "completed|browser_render|deep|1"
+      ],
+      "items": [
+        "ITEM1791763011642|deep|407|Success Page - ScrapingCourse.com|www.scrapingcourse.com/JOB1791763011644/ITEM1791763011642.html|"
+      ],
+      "worker_type": "deep",
+      "character_count": "407",
+      "verdict": "FAIL",
+      "reasons": [
+        "no_authenticated_content"
+      ],
+      "page_title": "Success Page - ScrapingCourse.com",
+      "stored_bytes": 13198,
+      "text_head": "Success Page - ScrapingCourse.com Scraping Course Welcome, Scraper! Logout Login Challenge Challenge Authentication Protected Data Chaz Kangeroo Hoodie $52 Teton Pullover Hoodie $70 Bruno Compete Hoodie $63 Frankie Sweatshirt $60 Hollister Backyard Sweatshirt $52 Stark Fundamental Hoodie $42 Hero Hoodie $54 Oslo Trek Hoodie $42 Abominable Hoodie $69 Mach Street Sweatshirt $62 Grayson Crewneck Swea"
+    },
+    {
+      "name": "login-csrf",
+      "url": "https://www.scrapingcourse.com/login/csrf",
+      "note": "CSRF + login -> dashboard",
+      "job_id": "JOB1791763011678",
+      "job_status": "completed",
+      "crawl_log": [
+        "completed|browser_render|deep|1"
+      ],
+      "items": [
+        "ITEM1791763011675|deep|407|Success Page - ScrapingCourse.com|www.scrapingcourse.com/JOB1791763011678/ITEM1791763011675.html|"
+      ],
+      "worker_type": "deep",
+      "character_count": "407",
+      "verdict": "FAIL",
+      "reasons": [
+        "no_authenticated_content"
+      ],
+      "page_title": "Success Page - ScrapingCourse.com",
+      "stored_bytes": 13198,
+      "text_head": "Success Page - ScrapingCourse.com Scraping Course Welcome, Scraper! Logout Login Challenge Challenge Authentication Protected Data Chaz Kangeroo Hoodie $52 Teton Pullover Hoodie $70 Bruno Compete Hoodie $63 Frankie Sweatshirt $60 Hollister Backyard Sweatshirt $52 Stark Fundamental Hoodie $42 Hero Hoodie $54 Oslo Trek Hoodie $42 Abominable Hoodie $69 Mach Street Sweatshirt $62 Grayson Crewneck Swea"
+    }
+  ]
+}

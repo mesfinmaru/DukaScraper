@@ -127,6 +127,31 @@ def crash_signature(event_type: str, worker_type: str, reason: str) -> str:
     return (prefix + digest)[:64]
 
 
+#: The platform-level diagnosis an export failure is filed under when the
+#: exporter reports no cause of its own.
+EXPORT_FAILURE_DETAIL = "MinIO unreachable or out of disk while writing the archive"
+
+
+def export_failure_signature(reason: str = "") -> str:
+    """Grouping key for failed exports.
+
+    ``export_failed`` was the one incident kind whose key was derived from its
+    own summary — and that summary names the export (``Export EXP1791745915333
+    failed …``), which is unique per failure. Every failed export therefore
+    opened a *new* card: twelve of them, each reading x1, for what is one MinIO
+    problem, which is the duplicate flooding the admin feed all over again on
+    the system side.
+
+    The key is now built from the cause, scrubbed of the volatile substrings by
+    ``crash_signature``, so a sustained outage counts up on a single card while
+    a genuinely different failure (an access denial is not a full disk) still
+    gets its own. ``reason`` is the exporter's own failure text; the export id
+    stays on the card for display and is deliberately not part of the key.
+    """
+    detail = (reason or "").strip() or EXPORT_FAILURE_DETAIL
+    return crash_signature("export_failed", "exporter", detail)
+
+
 @dataclass(frozen=True)
 class Alert:
     """One high-severity intelligence finding awaiting operator attention."""
@@ -291,8 +316,39 @@ def build_alert_email(alert: Alert, base_url: str = "") -> tuple[str, str]:
     return subject, "\n".join(lines)
 
 
-async def notify_alert_email(job_id: str, alert_id: str) -> bool:
-    """Email a threat alert only to the owner of the job that raised it.
+def alert_recipients(owner_email: str, admin_emails: list[str]) -> list[str]:
+    """The threat-alert audience: the job's owner first, then every admin.
+
+    De-duplicated case-insensitively while preserving order, because the common
+    case is an administrator running their own crawl — one person, and one
+    email. Addresses are compared case-folded but sent as given: an SMTP server
+    is entitled to treat the local part exactly as it is written.
+    """
+    seen: set[str] = set()
+    recipients: list[str] = []
+    for address in [owner_email, *(admin_emails or [])]:
+        clean = (address or "").strip()
+        if not clean:
+            continue
+        key = clean.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        recipients.append(clean)
+    return recipients
+
+
+async def notify_alert_email(job_id: str, alert_id: str) -> list[str]:
+    """Email a threat alert to the job's owner **and** every active admin.
+
+    Both audiences are told, for different reasons: the owner is the person
+    running the crawl and can act on the finding, and the administrators triage
+    the platform's threats. Alerting only the owner left an administrator's feed
+    showing findings nobody had been mailed about; alerting only the admins is
+    the same mistake in the other direction — the user whose crawl produced the
+    evidence would never be told. System incidents are deliberately not sent
+    this way: ``notify_system_alert_email`` keeps those administrator-only,
+    because a dependency outage is not a user's business.
 
     Reuses the SMTP settings that already deliver password resets, so no new
     credentials are introduced. Gated on ``ALERT_EMAILS_ENABLED`` because the
@@ -300,9 +356,8 @@ async def notify_alert_email(job_id: str, alert_id: str) -> bool:
     environment; when it is off this is a no-op and the alert still lands in the
     feed and the badge.
 
-    Resolves the recipient from ``jobs.user_id`` — the single ownership
-    relationship the whole system is scoped by — rather than from a configured
-    address list, so an operator is told about the jobs they actually ran.
+    Returns the addresses actually delivered to, which is what the tests and the
+    logs need to tell "nobody to notify" apart from "every send failed".
     """
     from app.common.config.settings import settings
     from app.storage.postgres.client import pg_client
@@ -312,36 +367,61 @@ async def notify_alert_email(job_id: str, alert_id: str) -> bool:
             "Alert %s raised; email notification disabled (ALERT_EMAILS_ENABLED=false)",
             alert_id,
         )
-        return False
+        return []
 
     row = await pg_client.get_alert(alert_id)
     if row is None:
         logger.warning("Alert %s has no row to email; skipping", alert_id)
-        return False
-    if row["job_id"] != job_id:
-        # The worker's upsert is keyed on item_id, so the alert it just wrote
-        # is the right row; anything else means the ids were crossed.
-        logger.warning("Alert %s belongs to job %s, not %s; skipping", alert_id, row["job_id"], job_id)
-        return False
+        return []
+    # Membership, not ``alerts.job_id``: a threat card is shared by every job
+    # that found the site and ``job_id`` only tracks the newest sighting, so a
+    # concurrent crawl refreshing the row could make this job's own alert look
+    # like it belonged to someone else and silently drop the email.
+    if not await pg_client.alert_raised_by_job(alert_id, job_id):
+        logger.warning(
+            "Alert %s was not raised by job %s; skipping email", alert_id, job_id
+        )
+        return []
     alert = _row_to_alert(row)
 
+    owner_email = ""
     job = await pg_client.get_job(job_id)
-    if not job:
-        return False
-    owner = await pg_client.get_user(job["user_id"])
-    recipient = (owner["email"] if owner else "") or ""
-    if not recipient:
-        logger.warning("Job %s has no owner email; alert %s not emailed", job_id, alert_id)
-        return False
+    if job:
+        owner = await pg_client.get_user(job["user_id"])
+        owner_email = ((owner["email"] if owner else "") or "").strip()
+    else:
+        logger.warning("Job %s is gone; alert %s goes to the administrators only", job_id, alert_id)
+
+    try:
+        admin_emails = list(await pg_client.list_admin_emails())
+    except Exception:
+        # A failed admin lookup must not cost the owner their notification.
+        logger.exception("Could not load administrator addresses for alert %s", alert_id)
+        admin_emails = []
+
+    recipients = alert_recipients(owner_email, admin_emails)
+    if not recipients:
+        logger.warning(
+            "Alert %s has no recipients — job %s has no owner email and no administrators exist",
+            alert_id, job_id,
+        )
+        return []
 
     subject, body = build_alert_email(alert, getattr(settings, "UI_BASE_URL", ""))
-    try:
-        await send_alert_email(recipient, subject, body)
-        logger.info("Emailed alert %s to owner %s", alert_id, recipient)
-    except Exception:
-        logger.exception("Could not email alert %s to owner %s", alert_id, recipient)
-        return False
-    return True
+    delivered: list[str] = []
+    for address in recipients:
+        try:
+            await send_alert_email(address, subject, body)
+            delivered.append(address)
+        except Exception:
+            # One unreachable mailbox must not cost the other recipients a
+            # threat alert — the same rule the system-incident path follows.
+            logger.exception("Could not email alert %s to %s", alert_id, address)
+    logger.info(
+        "Emailed threat alert %s to %s of %s recipient(s)",
+        alert_id, len(delivered), len(recipients),
+    )
+    return delivered
 
 
 # ── Persistence ───────────────────────────────────────────────
@@ -361,19 +441,43 @@ class ThreatAlert:
     #: re-stated it.
     previous_severity: int | None = None
 
+    #: True when the job named on this write had never raised this alert
+    #: before. A threat card is shared by every job that finds the site, so a
+    #: re-sighting by a *different* job is not "the same finding arriving
+    #: twice" — it is the first time that operator's crawl has seen it.
+    first_for_job: bool = False
+
+    #: How many sightings of the site this card has collected. 1 on first
+    #: sighting; higher means several crawls found the same thing.
+    occurrence_count: int = 1
+
     @property
     def escalated(self) -> bool:
         """True when this write made the finding materially worse.
 
-        The only two cases worth emailing: a brand-new alert, or an existing
-        one whose severity has gone *up*. Everything else — a Kafka redelivery,
-        a retry, a second pass producing the same label — is the same finding
-        arriving twice, and emailing for it trains recipients to filter the
-        channel rather than read it.
+        The two cases worth emailing *everyone*: a brand-new alert, or an
+        existing one whose severity has gone *up*. Everything else — a Kafka
+        redelivery, a retry, a second pass producing the same label — is the
+        same finding arriving twice, and emailing for it trains recipients to
+        filter the channel rather than read it.
         """
         return self.created or (
             self.previous_severity is not None and self.severity > self.previous_severity
         )
+
+    @property
+    def should_notify(self) -> bool:
+        """True when this write is news to at least one recipient.
+
+        Broader than ``escalated`` by exactly one case, and the difference is
+        the point: when another job has already collected the same site card, a
+        severity-unchanged sighting is still the *first* time the operator whose
+        crawl produced it hears about it. The alert is not duplicated — the
+        card is reused and marked unread — but the notification is not dropped
+        either. A re-analysis of the same item is news to nobody and stays
+        silent.
+        """
+        return self.escalated or self.first_for_job
 
 
 async def record_alert(
@@ -392,14 +496,16 @@ async def record_alert(
 ) -> ThreatAlert | None:
     """Mirror one intelligence row into ``alerts``.
 
-    Returns None when the finding does not qualify. Idempotent on ``item_id``:
-    a re-analysis of the same item updates the existing alert rather than
-    raising a duplicate, which is what happens today whenever Kafka
-    redelivers a parsed item.
+    Returns None when the finding does not qualify. Collapsed onto one card per
+    **site**: a re-analysis of the same item only refreshes the row, while the
+    same URL reached by a different job re-uses that card, counts the extra
+    sighting and clears its read state instead of appending a near-identical
+    second one.
 
-    The return value carries whether this was genuinely new, so the caller can
-    email only on a first sighting or an escalation rather than on every
-    delivery.
+    The return value carries whether this was genuinely new — to the platform
+    (``created``/``escalated``) and to the job that produced it
+    (``first_for_job``) — so the caller can email on a first sighting rather
+    than on every delivery.
     """
     from app.storage.postgres.client import pg_client
 
@@ -427,6 +533,10 @@ async def record_alert(
         severity=int(severity),
         created=bool(row.get("created")),
         previous_severity=int(previous) if previous is not None else None,
+        # Absent on a caller that stubs the database out; treating "unknown" as
+        # "not new" keeps a stub from inventing a notification.
+        first_for_job=bool(row.get("job_linked")),
+        occurrence_count=int(row.get("occurrence_count") or 1),
     )
     if result.created:
         logger.info(
@@ -437,6 +547,11 @@ async def record_alert(
         logger.warning(
             "Alert %s escalated %s -> %s (job=%s, item=%s)",
             result.alert_id, result.previous_severity, severity, job_id, item_id,
+        )
+    elif result.first_for_job:
+        logger.info(
+            "Alert %s re-sighted by job %s (x%s, severity=%s) — reused, marked unread",
+            result.alert_id, job_id, result.occurrence_count, severity,
         )
     else:
         logger.info(
