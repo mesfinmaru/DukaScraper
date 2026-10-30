@@ -22,6 +22,7 @@ wheels/
 .venv/
 venv/
 ENV/
+.freebuff/
 
 # Environment
 .env
